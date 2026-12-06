@@ -85,13 +85,9 @@
       if (key !== null) {
         apiKey = key.trim();
         localStorage.setItem('gemini_api_key', apiKey);
-        if (!apiKey) {
-          statusEl.textContent = 'Chave removida.';
-        } else if (!apiKey.startsWith('AIza') && !apiKey.startsWith('AQ.')) {
-          statusEl.textContent = 'Aviso: formato de chave incomum. Copie usando o ícone no AI Studio.';
-        } else {
-          statusEl.textContent = 'Chave salva! Toque na tela para falar.';
-        }
+        statusEl.textContent = apiKey
+          ? 'Chave salva! Toque na tela para falar.'
+          : 'Chave removida.';
       }
     });
 
@@ -260,9 +256,10 @@
       try {
         let rawText;
         try {
-          rawText = await callGemini('gemini-2.5-flash', userText);
+          rawText = await callGemini('gemini-3.5-flash-lite', userText);
         } catch (firstErr) {
-          if (firstErr.message.includes('not found') || firstErr.message.includes('404')) {
+          const msg = firstErr.message.toLowerCase();
+          if (msg.includes('not found') || msg.includes('404') || msg.includes('no longer available')) {
             rawText = await callGemini('gemini-2.5-flash-lite', userText);
           } else {
             throw firstErr;
