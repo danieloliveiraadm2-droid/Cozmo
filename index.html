@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cozmo Assistant</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background-color: #000000;
+      color: #00e5ff;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #status {
+      position: fixed;
+      bottom: 14px;
+      font-size: 13px;
+      color: rgba(0, 229, 255, 0.65);
+      text-align: center;
+      padding: 0 16px;
+      pointer-events: none;
+    }
+    #config-btn {
+      position: fixed;
+      top: 10px;
+      right: 12px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(0, 229, 255, 0.3);
+      color: #00e5ff;
+      border-radius: 50%;
+      width: 34px;
+      height: 34px;
+      font-size: 16px;
+      cursor: pointer;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+
+  <button id="config-btn" title="Configurar API Key">⚙️</button>
+  <canvas id="face"></canvas>
+  <div id="status">Toque na tela para ativar</div>
+
+  <script>
+    const canvas = document.getElementById('face');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const configBtn = document.getElementById('config-btn');
+
+    let apiKey = localStorage.getItem('gemini_api_key') || '';
+    let emotion = 'neutro'; // neutro, feliz, curioso, surpreso, bravo
+    let isListening = false;
+    let isSpeaking = false;
+    let blinkProgress = 0;
+    let lookX = 0, lookY = 0;
+    let targetLookX = 0, targetLookY = 0;
+
+    // Ajusta resolução para telas de alta densidade (Z Flip 7 FE)
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Configurar chave de API pelo próprio celular
+    configBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const key = prompt('Cole sua API Key do Google Gemini (AI Studio):', apiKey);
+      if (key !== null) {
+        apiKey = key.trim();
+        localStorage.setItem('gemini_api_key', apiKey);
+        statusEl.textContent = apiKey ? 'Chave salva! Toque para falar.' : 'Chave removida.';
+      }
+    });
+
+    // Animação dos olhos estilo Cozmo
+    function drawEyes() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      ctx.clearRect(0, 0, w, h);
+
+      lookX += (targetLookX - lookX) * 0.1;
+      lookY += (targetLookY - lookY) * 0.1;
+
+      const baseSize = Math.min(w, h);
+      const eyeW = baseSize * 0.24;
+      let eyeH = baseSize * 0.30;
+      const gap = baseSize * 0.12;
+      const radius = eyeW * 0.28;
+
+      if (emotion === 'surpreso') eyeH *= 1.18;
+      if (emotion === 'feliz') eyeH *= 0.72;
+      if (emotion === 'bravo') eyeH *= 0.78;
+      if (isSpeaking) eyeH *= (1 + Math.sin(Date.now() * 0.025) * 0.08);
+
+      // Aplica piscada
+      const currentH = Math.max(4, eyeH * (1 - blinkProgress));
+      const centerY = h * 0.47 + lookY;
+      const leftX = (w / 2) - gap / 2 - eyeW + lookX;
+      const rightX = (w / 2) + gap / 2 + lookX;
+
+      ctx.fillStyle = '#00e5ff';
+      ctx.shadowColor = '#00e5ff';
+      ctx.shadowBlur = 18;
+
+      drawSingleEye(leftX, centerY - currentH / 2, eyeW, currentH, radius);
+      drawSingleEye(rightX, centerY - currentH / 2, eyeW, currentH, radius);
+
+      // Pálpebra inferior sorrindo quando feliz
+      if (emotion === 'feliz' && blinkProgress < 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(leftX + eyeW / 2, centerY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.arc(rightX + eyeW / 2, centerY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.fill();
+      }
+
+      // Sobrancelha inclinada quando bravo ou curioso
+      if ((emotion === 'bravo' || emotion === 'curioso') && blinkProgress < 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.save();
+        ctx.translate(leftX + eyeW / 2, centerY - currentH / 2);
+        ctx.rotate(emotion === 'bravo' ? 0.25 : -0.15);
+        ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(rightX + eyeW / 2, centerY - currentH / 2);
+        ctx.rotate(emotion === 'bravo' ? -0.25 : 0.05);
+        ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+        ctx.restore();
+      }
+
+      requestAnimationFrame(drawEyes);
+    }
+
+    function drawSingleEye(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, Math.min(r, h / 2));
+      ctx.fill();
+    }
+
+    // Piscadas e movimento natural
+    setInterval(() => {
+      if (Math.random() < 0.65) {
+        let step = 0;
+        const blinkInt = setInterval(() => {
+          step += 0.25;
+          blinkProgress = step <= 1 ? step : 2 - step;
+          if (step >= 2) {
+            blinkProgress = 0;
+            clearInterval(blinkInt);
+          }
+        }, 25);
+      }
+      if (!isListening && !isSpeaking) {
+        targetLookX = (Math.random() - 0.5) * 24;
+        targetLookY = (Math.random() - 0.5) * 14;
+      } else {
+        targetLookX = 0;
+        targetLookY = 0;
+      }
+    }, 2800);
+
+    drawEyes();
+
+    // Reconhecimento de Voz (STT) e Síntese de Fala (TTS)
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = 'pt-BR';
+      recognition.continuous = false;
+      recognition.interimResults = false;
+
+      recognition.onstart = () => {
+        isListening = true;
+        emotion = 'curioso';
+        statusEl.textContent = 'Ouvindo...';
+      };
+
+      recognition.onresult = async (event) => {
+        const text = event.results[0][0].transcript;
+        statusEl.textContent = `"${text}"`;
+        isListening = false;
+        await askAI(text);
+      };
+
+      recognition.onerror = (e) => {
+        isListening = false;
+        emotion = 'neutro';
+        statusEl.textContent = e.error === 'no-speech'
+          ? 'Toque na tela para falar'
+          : `Erro no mic: ${e.error}`;
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+      };
+    }
+
+    function startListening() {
+      if (!apiKey) {
+        statusEl.textContent = 'Toque na engrenagem ⚙️ acima para inserir sua API Key.';
+        return;
+      }
+      if (!recognition) {
+        statusEl.textContent = 'Navegador sem suporte a voz.';
+        return;
+      }
+      if (isSpeaking) window.speechSynthesis.cancel();
+      try {
+        recognition.start();
+      } catch (e) {}
+    }
+
+    // Chamada direta para a API do Gemini
+    async function askAI(userText) {
+      statusEl.textContent = 'Pensando...';
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            system_instruction: {
+              parts: [{
+                text: 'Você é um mini robô assistente simpático e expressivo chamado Cozmo. Responda sempre em português do Brasil, de forma curta e natural (máximo 2 frases), sem markdown ou emojis. Responda EXCLUSIVAMENTE em JSON válido no formato: {"emocao": "feliz|curioso|surpreso|bravo|neutro", "resposta": "seu texto aqui"}'
+              }]
+            },
+            contents: [{ parts: [{ text: userText }] }],
+            generationConfig: { responseMimeType: 'application/json' }
+          })
+        });
+
+        const data = await response.json();
+        const rawText = data.candidates[0].content.parts[0].text;
+        const parsed = JSON.parse(rawText);
+
+        emotion = parsed.emocao || 'feliz';
+        speak(parsed.resposta);
+      } catch (err) {
+        emotion = 'bravo';
+        statusEl.textContent = 'Falha na API. Verifique sua chave ou conexão.';
+      }
+    }
+
+    function speak(text) {
+      statusEl.textContent = text;
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'pt-BR';
+      utterance.pitch = 1.15; // Tom levemente robótico/amigável
+      utterance.rate = 1.05;
+
+      utterance.onstart = () => { isSpeaking = true; };
+      utterance.onend = () => {
+        isSpeaking = false;
+        emotion = 'neutro';
+        // Volta a ouvir automaticamente após responder
+        setTimeout(startListening, 400);
+      };
+
+      window.speechSynthesis.speak(utterance);
+    }
+
+    document.body.addEventListener('click', startListening);
+  </script>
+</body>
+</html>
