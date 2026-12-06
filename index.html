@@ -27,10 +27,12 @@
       position: fixed;
       bottom: 14px;
       font-size: 13px;
-      color: rgba(0, 229, 255, 0.65);
+      color: rgba(0, 229, 255, 0.75);
       text-align: center;
       padding: 0 16px;
       pointer-events: none;
+      max-width: 95vw;
+      word-wrap: break-word;
     }
     #config-btn {
       position: fixed;
@@ -60,15 +62,14 @@
     const statusEl = document.getElementById('status');
     const configBtn = document.getElementById('config-btn');
 
-    let apiKey = localStorage.getItem('gemini_api_key') || '';
-    let emotion = 'neutro'; // neutro, feliz, curioso, surpreso, bravo
+    let apiKey = (localStorage.getItem('gemini_api_key') || '').trim();
+    let emotion = 'neutro';
     let isListening = false;
     let isSpeaking = false;
     let blinkProgress = 0;
     let lookX = 0, lookY = 0;
     let targetLookX = 0, targetLookY = 0;
 
-    // Ajusta resolução para telas de alta densidade (Z Flip 7 FE)
     function resize() {
       const dpr = window.devicePixelRatio || 1;
       canvas.width = window.innerWidth * dpr;
@@ -78,18 +79,22 @@
     window.addEventListener('resize', resize);
     resize();
 
-    // Configurar chave de API pelo próprio celular
     configBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const key = prompt('Cole sua API Key do Google Gemini (AI Studio):', apiKey);
+      const key = prompt('Cole sua API Key do Google AI Studio (começa com AQ. ou AIza):', apiKey);
       if (key !== null) {
         apiKey = key.trim();
         localStorage.setItem('gemini_api_key', apiKey);
-        statusEl.textContent = apiKey ? 'Chave salva! Toque para falar.' : 'Chave removida.';
+        if (!apiKey) {
+          statusEl.textContent = 'Chave removida.';
+        } else if (!apiKey.startsWith('AIza') && !apiKey.startsWith('AQ.')) {
+          statusEl.textContent = 'Aviso: formato de chave incomum. Copie usando o ícone no AI Studio.';
+        } else {
+          statusEl.textContent = 'Chave salva! Toque na tela para falar.';
+        }
       }
     });
 
-    // Animação dos olhos estilo Cozmo
     function drawEyes() {
       const w = window.innerWidth;
       const h = window.innerHeight;
@@ -109,7 +114,6 @@
       if (emotion === 'bravo') eyeH *= 0.78;
       if (isSpeaking) eyeH *= (1 + Math.sin(Date.now() * 0.025) * 0.08);
 
-      // Aplica piscada
       const currentH = Math.max(4, eyeH * (1 - blinkProgress));
       const centerY = h * 0.47 + lookY;
       const leftX = (w / 2) - gap / 2 - eyeW + lookX;
@@ -122,7 +126,6 @@
       drawSingleEye(leftX, centerY - currentH / 2, eyeW, currentH, radius);
       drawSingleEye(rightX, centerY - currentH / 2, eyeW, currentH, radius);
 
-      // Pálpebra inferior sorrindo quando feliz
       if (emotion === 'feliz' && blinkProgress < 0.5) {
         ctx.fillStyle = '#000000';
         ctx.shadowBlur = 0;
@@ -132,7 +135,6 @@
         ctx.fill();
       }
 
-      // Sobrancelha inclinada quando bravo ou curioso
       if ((emotion === 'bravo' || emotion === 'curioso') && blinkProgress < 0.5) {
         ctx.fillStyle = '#000000';
         ctx.shadowBlur = 0;
@@ -158,7 +160,6 @@
       ctx.fill();
     }
 
-    // Piscadas e movimento natural
     setInterval(() => {
       if (Math.random() < 0.65) {
         let step = 0;
@@ -182,7 +183,6 @@
 
     drawEyes();
 
-    // Reconhecimento de Voz (STT) e Síntese de Fala (TTS)
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     let recognition = null;
 
@@ -210,7 +210,7 @@
         emotion = 'neutro';
         statusEl.textContent = e.error === 'no-speech'
           ? 'Toque na tela para falar'
-          : `Erro no mic: ${e.error}`;
+          : `Erro no microfone: ${e.error}`;
       };
 
       recognition.onend = () => {
@@ -233,34 +233,55 @@
       } catch (e) {}
     }
 
-    // Chamada direta para a API do Gemini
+    async function callGemini(model, userText) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{
+              text: 'Você é um mini robô assistente simpático e expressivo chamado Cozmo. Responda sempre em português, de forma curta e natural (máximo 2 frases), sem markdown ou emojis. Responda EXCLUSIVAMENTE em JSON válido no formato: {"emocao": "feliz|curioso|surpreso|bravo|neutro", "resposta": "seu texto aqui"}'
+            }]
+          },
+          contents: [{ parts: [{ text: userText }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        throw new Error(data.error?.message || `HTTP ${response.status}`);
+      }
+      return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    }
+
     async function askAI(userText) {
       statusEl.textContent = 'Pensando...';
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: {
-              parts: [{
-                text: 'Você é um mini robô assistente simpático e expressivo chamado Cozmo. Responda sempre em português do Brasil, de forma curta e natural (máximo 2 frases), sem markdown ou emojis. Responda EXCLUSIVAMENTE em JSON válido no formato: {"emocao": "feliz|curioso|surpreso|bravo|neutro", "resposta": "seu texto aqui"}'
-              }]
-            },
-            contents: [{ parts: [{ text: userText }] }],
-            generationConfig: { responseMimeType: 'application/json' }
-          })
-        });
+        let rawText;
+        try {
+          rawText = await callGemini('gemini-2.5-flash', userText);
+        } catch (firstErr) {
+          if (firstErr.message.includes('not found') || firstErr.message.includes('404')) {
+            rawText = await callGemini('gemini-2.5-flash-lite', userText);
+          } else {
+            throw firstErr;
+          }
+        }
 
-        const data = await response.json();
-        const rawText = data.candidates[0].content.parts[0].text;
-        const parsed = JSON.parse(rawText);
+        const cleaned = rawText.replace(/```json|```/gi, '').trim();
+        let parsed;
+        try {
+          parsed = JSON.parse(cleaned);
+        } catch {
+          parsed = { emocao: 'feliz', resposta: cleaned };
+        }
 
         emotion = parsed.emocao || 'feliz';
-        speak(parsed.resposta);
+        speak(parsed.resposta || 'Não consegui formular uma resposta.');
       } catch (err) {
         emotion = 'bravo';
-        statusEl.textContent = 'Falha na API. Verifique sua chave ou conexão.';
+        statusEl.textContent = `Erro API: ${err.message}`;
       }
     }
 
@@ -268,14 +289,13 @@
       statusEl.textContent = text;
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = 'pt-BR';
-      utterance.pitch = 1.15; // Tom levemente robótico/amigável
+      utterance.pitch = 1.15;
       utterance.rate = 1.05;
 
       utterance.onstart = () => { isSpeaking = true; };
       utterance.onend = () => {
         isSpeaking = false;
         emotion = 'neutro';
-        // Volta a ouvir automaticamente após responder
         setTimeout(startListening, 400);
       };
 
