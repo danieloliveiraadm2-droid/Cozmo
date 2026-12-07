@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cozmo Assistant</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#000000">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background-color: #000000;
+      color: #00e5ff;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #status {
+      position: fixed;
+      bottom: 14px;
+      font-size: 13px;
+      opacity: 0.8;
+      text-align: center;
+      padding: 0 16px;
+      pointer-events: none;
+      max-width: 95vw;
+      word-wrap: break-word;
+    }
+    #config-btn {
+      position: fixed;
+      top: 10px;
+      right: 12px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      color: #00e5ff;
+      border-radius: 50%;
+      width: 34px;
+      height: 34px;
+      font-size: 16px;
+      cursor: pointer;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+
+  <button id="config-btn" title="Configurar API Key">⚙️</button>
+  <canvas id="face"></canvas>
+  <div id="status">Toque na tela para ativar</div>
+
+  <script>
+    // =========================================================
+    // PERSONALIZAÇÃO DO COZMO (altere apenas os valores abaixo)
+    // =========================================================
+    const CONFIG = {
+      corOlhos: '#00e5ff',     // Ex: '#00e5ff' (azul), '#00ff66' (verde), '#ff2a2a' (vermelho), '#ffaa00' (laranja)
+      tomDeVoz: 1.15,          // 0.5 (grave) até 1.6 (agudo)
+      velocidadeVoz: 1.05,     // 0.8 (calma) até 1.3 (rápida)
+      mostrarBoca: true,       // true = mostra a boca animada | false = apenas olhos
+      efeitoMosquito: true,    // true = mosquitinho voa na tela | false = desativado
+      personalidade: 'Você é um mini robô assistente simpático, curioso e bem-humorado chamado Cozmo.'
+    };
+    // =========================================================
+
+    const canvas = document.getElementById('face');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const configBtn = document.getElementById('config-btn');
+
+    document.body.style.color = CONFIG.corOlhos;
+    statusEl.style.color = CONFIG.corOlhos;
+    configBtn.style.color = CONFIG.corOlhos;
+    configBtn.style.borderColor = CONFIG.corOlhos;
+
+    let apiKey = (localStorage.getItem('gemini_api_key') || '').trim();
+    let emotion = 'neutro';
+    let isListening = false;
+    let isSpeaking = false;
+    let blinkProgress = 0;
+    let lookX = 0, lookY = 0;
+    let targetLookX = 0, targetLookY = 0;
+
+    // Estado do mosquitinho
+    const fly = {
+      active: false,
+      x: 0,
+      y: 0,
+      angle: 0,
+      speed: 2.4,
+      timer: 0,
+      leaving: false
+    };
+
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    configBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const key = prompt('Cole sua API Key do Google AI Studio (começa com AQ. ou AIza):', apiKey);
+      if (key !== null) {
+        apiKey = key.trim();
+        localStorage.setItem('gemini_api_key', apiKey);
+        statusEl.textContent = apiKey
+          ? 'Chave salva! Toque na tela para falar.'
+          : 'Chave removida.';
+      }
+    });
+
+    function spawnFly() {
+      if (!CONFIG.efeitoMosquito || fly.active || isListening || isSpeaking) return;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const fromLeft = Math.random() < 0.5;
+      fly.active = true;
+      fly.leaving = false;
+      fly.x = fromLeft ? -15 : w + 15;
+      fly.y = h * (0.25 + Math.random() * 0.45);
+      fly.angle = fromLeft ? 0 : Math.PI;
+      fly.timer = 450; // ~7.5 segundos na tela
+    }
+
+    function updateAndDrawFly(w, h, eyeCenterY) {
+      if (!fly.active) return;
+
+      fly.timer--;
+      if (fly.timer <= 0 || isListening || isSpeaking) {
+        fly.leaving = true;
+      }
+
+      if (fly.leaving) {
+        const exitDir = fly.x < w / 2 ? -1 : 1;
+        fly.x += exitDir * 6.5;
+        fly.y -= 2.2;
+        if (fly.x < -30 || fly.x > w + 30) {
+          fly.active = false;
+          targetLookX = 0;
+          targetLookY = 0;
+          return;
+        }
+      } else {
+        // Movimento orgânico de voo com curvas e pequenas mudanças de direção
+        fly.angle += (Math.random() - 0.5) * 0.38;
+        const marginX = w * 0.14;
+        const marginTop = h * 0.16;
+        const marginBottom = h * 0.78;
+
+        if (fly.x < marginX) fly.angle = 0 + (Math.random() - 0.5) * 0.5;
+        if (fly.x > w - marginX) fly.angle = Math.PI + (Math.random() - 0.5) * 0.5;
+        if (fly.y < marginTop) fly.angle = Math.PI / 2 + (Math.random() - 0.5) * 0.5;
+        if (fly.y > marginBottom) fly.angle = -Math.PI / 2 + (Math.random() - 0.5) * 0.5;
+
+        const currentSpeed = fly.speed + Math.sin(Date.now() * 0.01) * 0.9;
+        fly.x += Math.cos(fly.angle) * currentSpeed;
+        fly.y += Math.sin(fly.angle) * currentSpeed + Math.sin(Date.now() * 0.03) * 1.1;
+
+        // Faz os olhos acompanharem a posição exata do mosquito
+        targetLookX = Math.max(-36, Math.min(36, (fly.x - w / 2) * 0.28));
+        targetLookY = Math.max(-24, Math.min(24, (fly.y - eyeCenterY) * 0.28));
+      }
+
+      // Desenha o mosquitinho e as asas batendo
+      const wingFlap = Math.sin(Date.now() * 0.12) * 5;
+      ctx.save();
+      ctx.translate(fly.x, fly.y);
+
+      // Asas translúcidas
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.ellipse(-3, -4 - Math.abs(wingFlap) * 0.4, 4.5, 2.2, -0.5, 0, Math.PI * 2);
+      ctx.ellipse(3, -4 - Math.abs(wingFlap) * 0.4, 4.5, 2.2, 0.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Corpinho brilhante
+      ctx.fillStyle = '#ffffff';
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function drawMouth(w, centerY, eyeW, eyeH) {
+      if (!CONFIG.mostrarBoca) return;
+
+      const mouthX = w / 2 + lookX * 0.65;
+      const mouthY = centerY + eyeH * 0.72 + lookY * 0.4;
+      const mouthW = eyeW * 0.72;
+
+      ctx.save();
+      ctx.strokeStyle = CONFIG.corOlhos;
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 14;
+      ctx.lineWidth = Math.max(3.5, eyeW * 0.065);
+      ctx.lineCap = 'round';
+
+      if (isSpeaking) {
+        // Boca animada abrindo e fechando conforme a fala
+        const openAmt = 4 + Math.abs(Math.sin(Date.now() * 0.02)) * (eyeH * 0.22);
+        ctx.beginPath();
+        ctx.roundRect(mouthX - mouthW * 0.42, mouthY - openAmt / 2, mouthW * 0.84, openAmt, openAmt / 2);
+        ctx.fill();
+      } else if (emotion === 'feliz') {
+        // Sorriso simpático
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.45, mouthY - 3);
+        ctx.quadraticCurveTo(mouthX, mouthY + eyeH * 0.24, mouthX + mouthW * 0.45, mouthY - 3);
+        ctx.stroke();
+      } else if (emotion === 'surpreso') {
+        // Pequeno "O" de surpresa
+        ctx.beginPath();
+        ctx.ellipse(mouthX, mouthY + 2, mouthW * 0.18, eyeH * 0.13, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (emotion === 'bravo') {
+        // Boca franzida / irritada
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.4, mouthY + 6);
+        ctx.quadraticCurveTo(mouthX, mouthY - eyeH * 0.14, mouthX + mouthW * 0.4, mouthY + 6);
+        ctx.stroke();
+      } else if (emotion === 'curioso' || fly.active) {
+        // Pequeno sorriso de canto / curiosidade
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.3, mouthY + 2);
+        ctx.quadraticCurveTo(mouthX + mouthW * 0.1, mouthY + 6, mouthX + mouthW * 0.38, mouthY - 4);
+        ctx.stroke();
+      } else {
+        // Expressão neutra relaxada
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.32, mouthY);
+        ctx.quadraticCurveTo(mouthX, mouthY + 6, mouthX + mouthW * 0.32, mouthY);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    function drawFace() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      ctx.clearRect(0, 0, w, h);
+
+      lookX += (targetLookX - lookX) * 0.14;
+      lookY += (targetLookY - lookY) * 0.14;
+
+      const baseSize = Math.min(w, h);
+      const eyeW = baseSize * 0.23;
+      let eyeH = baseSize * 0.28;
+      const gap = baseSize * 0.12;
+      const radius = eyeW * 0.28;
+
+      if (emotion === 'surpreso') eyeH *= 1.16;
+      if (emotion === 'feliz') eyeH *= 0.72;
+      if (emotion === 'bravo') eyeH *= 0.78;
+      if (isSpeaking) eyeH *= (1 + Math.sin(Date.now() * 0.025) * 0.06);
+
+      const currentH = Math.max(4, eyeH * (1 - blinkProgress));
+      const baseCenterY = CONFIG.mostrarBoca ? h * 0.42 : h * 0.47;
+      const centerY = baseCenterY + lookY;
+      const leftX = (w / 2) - gap / 2 - eyeW + lookX;
+      const rightX = (w / 2) + gap / 2 + lookX;
+
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 18;
+
+      drawSingleEye(leftX, centerY - currentH / 2, eyeW, currentH, radius);
+      drawSingleEye(rightX, centerY - currentH / 2, eyeW, currentH, radius);
+
+      if (emotion === 'feliz' && blinkProgress < 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(leftX + eyeW / 2, centerY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.arc(rightX + eyeW / 2, centerY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.fill();
+      }
+
+      const activeEmotion = (fly.active && !isListening && !isSpeaking) ? 'curioso' : emotion;
+      if ((activeEmotion === 'bravo' || activeEmotion === 'curioso') && blinkProgress < 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.save();
+        ctx.translate(leftX + eyeW / 2, centerY - currentH / 2);
+        ctx.rotate(activeEmotion === 'bravo' ? 0.25 : -0.15);
+        ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(rightX + eyeW / 2, centerY - currentH / 2);
+        ctx.rotate(activeEmotion === 'bravo' ? -0.25 : 0.05);
+        ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+        ctx.restore();
+      }
+
+      drawMouth(w, centerY, eyeW, eyeH);
+      updateAndDrawFly(w, h, baseCenterY);
+
+      requestAnimationFrame(drawFace);
+    }
+
+    function drawSingleEye(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, Math.min(r, h / 2));
+      ctx.fill();
+    }
+
+    // Piscadas e olhar aleatório quando não há mosquito na tela
+    setInterval(() => {
+      if (Math.random() < 0.65) {
+        let step = 0;
+        const blinkInt = setInterval(() => {
+          step += 0.25;
+          blinkProgress = step <= 1 ? step : 2 - step;
+          if (step >= 2) {
+            blinkProgress = 0;
+            clearInterval(blinkInt);
+          }
+        }, 25);
+      }
+      if (!fly.active) {
+        if (!isListening && !isSpeaking) {
+          targetLookX = (Math.random() - 0.5) * 24;
+          targetLookY = (Math.random() - 0.5) * 14;
+        } else {
+          targetLookX = 0;
+          targetLookY = 0;
+        }
+      }
+    }, 2800);
+
+    // Dispara o mosquitinho periodicamente em modo repouso
+    setInterval(() => {
+      if (Math.random() < 0.75) {
+        spawnFly();
+      }
+    }, 14000);
+
+    // Primeiro mosquito aparece 4 segundos após abrir a tela para você testar logo
+    setTimeout(spawnFly, 4000);
+
+    drawFace();
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = 'pt-BR';
+      recognition.continuous = false;
+      recognition.interimResults = false;
+
+      recognition.onstart = () => {
+        isListening = true;
+        if (fly.active) fly.leaving = true;
+        emotion = 'curioso';
+        statusEl.textContent = 'Ouvindo...';
+      };
+
+      recognition.onresult = async (event) => {
+        const text = event.results[0][0].transcript;
+        statusEl.textContent = `"${text}"`;
+        isListening = false;
+        await askAI(text);
+      };
+
+      recognition.onerror = (e) => {
+        isListening = false;
+        emotion = 'neutro';
+        statusEl.textContent = e.error === 'no-speech'
+          ? 'Toque na tela para falar'
+          : `Erro no microfone: ${e.error}`;
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+      };
+    }
+
+    function startListening() {
+      if (!apiKey) {
+        statusEl.textContent = 'Toque na engrenagem ⚙️ acima para inserir sua API Key.';
+        return;
+      }
+      if (!recognition) {
+        statusEl.textContent = 'Navegador sem suporte a voz.';
+        return;
+      }
+      if (isSpeaking) window.speechSynthesis.cancel();
+      try {
+        recognition.start();
+      } catch (e) {}
+    }
+
+    async function callGemini(model, userText) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const systemPrompt = `${CONFIG.personalidade} Responda sempre em português, de forma curta e natural (máximo 2 frases), sem markdown ou emojis. Responda EXCLUSIVAMENTE em JSON válido no formato: {"emocao": "feliz|curioso|surpreso|bravo|neutro", "resposta": "seu texto aqui"}`;
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: systemPrompt }]
+          },
+          contents: [{ parts: [{ text: userText }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        throw new Error(data.error?.message || `HTTP ${response.status}`);
+      }
+      return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    }
+
+    async function askAI(userText) {
+      statusEl.textContent = 'Pensando...';
+      try {
+        let rawText;
+        try {
+          rawText = await callGemini('gemini-3.5-flash-lite', userText);
+        } catch (firstErr) {
+          const msg = firstErr.message.toLowerCase();
+          if (msg.includes('not found') || msg.includes('404') || msg.includes('no longer available')) {
+            rawText = await callGemini('gemini-2.5-flash-lite', userText);
+          } else {
+            throw firstErr;
+          }
+        }
+
+        const cleaned = rawText.replace(/```json|```/gi, '').trim();
+        let parsed;
+        try {
+          parsed = JSON.parse(cleaned);
+        } catch {
+          parsed = { emocao: 'feliz', resposta: cleaned };
+        }
+
+        emotion = parsed.emocao || 'feliz';
+        speak(parsed.resposta || 'Não consegui formular uma resposta.');
+      } catch (err) {
+        emotion = 'bravo';
+        statusEl.textContent = `Erro API: ${err.message}`;
+      }
+    }
+
+    function speak(text) {
+      statusEl.textContent = text;
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'pt-BR';
+      utterance.pitch = CONFIG.tomDeVoz;
+      utterance.rate = CONFIG.velocidadeVoz;
+
+      utterance.onstart = () => { isSpeaking = true; };
+      utterance.onend = () => {
+        isSpeaking = false;
+        emotion = 'neutro';
+        setTimeout(startListening, 400);
+      };
+
+      window.speechSynthesis.speak(utterance);
+    }
+
+    document.body.addEventListener('click', startListening);
+  </script>
+</body>
+</html>
