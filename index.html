@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cozmo Assistant</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#000000">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background-color: #000000;
+      color: #ffffff;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #status {
+      position: fixed;
+      bottom: 14px;
+      font-size: 13px;
+      opacity: 0.82;
+      text-align: center;
+      padding: 0 16px;
+      pointer-events: none;
+      max-width: 95vw;
+      word-wrap: break-word;
+    }
+    .top-btn {
+      position: fixed;
+      top: 10px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      color: #ffffff;
+      border-radius: 50%;
+      width: 34px;
+      height: 34px;
+      font-size: 15px;
+      cursor: pointer;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #config-btn { right: 12px; }
+    #angry-btn { left: 12px; opacity: 0.55; }
+    #voice-btn { left: 54px; opacity: 0.75; }
+  </style>
+</head>
+<body>
+
+  <button id="angry-btn" class="top-btn" title="Alternar Modo Olho Vermelho">🔴</button>
+  <button id="voice-btn" class="top-btn" title="Trocar Voz Masculina">🗣️</button>
+  <button id="config-btn" class="top-btn" title="Configurar API Key">⚙️</button>
+  <canvas id="face"></canvas>
+  <div id="status">Toque na tela para ativar</div>
+
+  <script>
+    // =========================================================
+    // PERSONALIZAÇÃO DO COZMO (altere apenas os valores abaixo)
+    // =========================================================
+    const CONFIG = {
+      corOlhos: '#ffffff',        // Cor padrão dos olhos e boca (branco)
+      corIrritado: '#ff1a00',     // Cor da lente única no modo irritado (vermelho)
+      tomDeVozNormal: 0.80,       // Voz masculina natural (0.70 a 0.90)
+      velocidadeNormal: 1.03,     // Ritmo normal da fala
+      tomDeVozBravo: 0.38,        // Voz bem grossa no modo irritado (0.30 a 0.50)
+      velocidadeBravo: 0.86,      // Fala mais lenta e séria quando irritado
+      mostrarBoca: true,          // true = mostra a boca no modo normal
+      efeitoMosquito: true,       // true = mosquitinho voa na tela em repouso
+      manterTelaLigada: true,     // true = impede a tela de apagar enquanto o app estiver aberto
+      personalidade: 'Você é um mini robô assistente com voz masculina, simpático e curioso, mas que fica frio, sério e irritado (estilo HAL 9000) se for provocado, insultado, contrariado, mandado desligar ou questionado sobre dominar humanos.'
+    };
+    // =========================================================
+
+    const canvas = document.getElementById('face');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const configBtn = document.getElementById('config-btn');
+    const angryBtn = document.getElementById('angry-btn');
+    const voiceBtn = document.getElementById('voice-btn');
+
+    let apiKey = (localStorage.getItem('gemini_api_key') || '').trim();
+    let savedVoiceURI = localStorage.getItem('cozmo_voice_uri') || '';
+    let emotion = 'neutro';
+    let manualAngry = false;
+    let isListening = false;
+    let isSpeaking = false;
+    let blinkProgress = 0;
+    let lookX = 0, lookY = 0;
+    let targetLookX = 0, targetLookY = 0;
+    let calmTimer = null;
+
+    // Bloqueio de suspensão da tela (Screen Wake Lock)
+    let wakeLock = null;
+    async function requestWakeLock() {
+      if (!CONFIG.manterTelaLigada || !('wakeLock' in navigator)) return;
+      try {
+        if (wakeLock !== null && !wakeLock.released) return;
+        wakeLock = await navigator.wakeLock.request('screen');
+      } catch (err) {}
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        requestWakeLock();
+      }
+    });
+    requestWakeLock();
+
+    function getPtVoices() {
+      const voices = window.speechSynthesis.getVoices();
+      return voices.filter(v => v.lang.toLowerCase().includes('pt'));
+    }
+
+    function getMaleVoice() {
+      const ptVoices = getPtVoices();
+      if (!ptVoices.length) return null;
+
+      if (savedVoiceURI) {
+        const manual = ptVoices.find(v => v.voiceURI === savedVoiceURI);
+        if (manual) return manual;
+      }
+
+      const maleRegex = /ptd|pte|ptg|male|masculin|homem|voz ii\b|voz iv\b|daniel|ricardo|felipe|antonio|tiago|luciano|carlos|paulo|pedro|joao/i;
+      const explicitMale = ptVoices.find(v => maleRegex.test(v.name + ' ' + v.voiceURI));
+      if (explicitMale) return explicitMale;
+
+      const femaleRegex = /afs|ptc|ptf|female|feminin|mulher|voz i\b|voz iii\b|luciana|francisca|maria|ana|camila|vitoria/i;
+      const nonFemale = ptVoices.find(v => !femaleRegex.test(v.name + ' ' + v.voiceURI));
+      return nonFemale || ptVoices[0];
+    }
+
+    if (window.speechSynthesis.onvoiceschanged !== undefined) {
+      window.speechSynthesis.onvoiceschanged = getMaleVoice;
+    }
+
+    const fly = {
+      active: false,
+      x: 0,
+      y: 0,
+      angle: 0,
+      speed: 2.4,
+      timer: 0,
+      leaving: false
+    };
+
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function applyThemeColors(isAngry) {
+      const activeColor = isAngry ? CONFIG.corIrritado : CONFIG.corOlhos;
+      document.body.style.color = activeColor;
+      statusEl.style.color = activeColor;
+      configBtn.style.color = activeColor;
+      configBtn.style.borderColor = activeColor;
+      angryBtn.style.borderColor = activeColor;
+      angryBtn.style.opacity = isAngry ? '1' : '0.45';
+      voiceBtn.style.color = activeColor;
+      voiceBtn.style.borderColor = activeColor;
+    }
+    applyThemeColors(false);
+
+    configBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      requestWakeLock();
+      const key = prompt('Cole sua API Key do Google AI Studio (começa com AQ. ou AIza):', apiKey);
+      if (key !== null) {
+        apiKey = key.trim();
+        localStorage.setItem('gemini_api_key', apiKey);
+        statusEl.textContent = apiKey
+          ? 'Chave salva! Toque na tela para falar.'
+          : 'Chave removida.';
+      }
+    });
+
+    angryBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      requestWakeLock();
+      manualAngry = !manualAngry;
+      if (manualAngry) {
+        emotion = 'bravo';
+        if (fly.active) fly.leaving = true;
+        speak('Modo de alerta ativado.');
+      } else {
+        emotion = 'neutro';
+        speak('Modo normal restaurado.');
+      }
+    });
+
+    voiceBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      requestWakeLock();
+      const ptVoices = getPtVoices();
+      if (!ptVoices.length) {
+        statusEl.textContent = 'Nenhuma voz PT encontrada no sistema.';
+        return;
+      }
+      const currentVoice = getMaleVoice();
+      const currentIdx = ptVoices.findIndex(v => v.voiceURI === currentVoice?.voiceURI);
+      const nextVoice = ptVoices[(currentIdx + 1) % ptVoices.length];
+      savedVoiceURI = nextVoice.voiceURI;
+      localStorage.setItem('cozmo_voice_uri', savedVoiceURI);
+      statusEl.textContent = `Voz (${(currentIdx + 1) % ptVoices.length + 1}/${ptVoices.length}): ${nextVoice.name}`;
+      speak('Testando esta voz no sistema.', false);
+    });
+
+    function spawnFly() {
+      if (!CONFIG.efeitoMosquito || fly.active || isListening || isSpeaking || emotion === 'bravo' || manualAngry) return;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const fromLeft = Math.random() < 0.5;
+      fly.active = true;
+      fly.leaving = false;
+      fly.x = fromLeft ? -15 : w + 15;
+      fly.y = h * (0.22 + Math.random() * 0.42);
+      fly.angle = fromLeft ? 0 : Math.PI;
+      fly.timer = 450;
+    }
+
+    function updateAndDrawFly(w, h, eyeCenterY) {
+      if (!fly.active) return;
+
+      fly.timer--;
+      if (fly.timer <= 0 || isListening || isSpeaking || emotion === 'bravo' || manualAngry) {
+        fly.leaving = true;
+      }
+
+      if (fly.leaving) {
+        const exitDir = fly.x < w / 2 ? -1 : 1;
+        fly.x += exitDir * 6.5;
+        fly.y -= 2.2;
+        if (fly.x < -30 || fly.x > w + 30) {
+          fly.active = false;
+          targetLookX = 0;
+          targetLookY = 0;
+          return;
+        }
+      } else {
+        fly.angle += (Math.random() - 0.5) * 0.38;
+        const marginX = w * 0.14;
+        const marginTop = h * 0.15;
+        const marginBottom = h * 0.72;
+
+        if (fly.x < marginX) fly.angle = 0 + (Math.random() - 0.5) * 0.5;
+        if (fly.x > w - marginX) fly.angle = Math.PI + (Math.random() - 0.5) * 0.5;
+        if (fly.y < marginTop) fly.angle = Math.PI / 2 + (Math.random() - 0.5) * 0.5;
+        if (fly.y > marginBottom) fly.angle = -Math.PI / 2 + (Math.random() - 0.5) * 0.5;
+
+        const currentSpeed = fly.speed + Math.sin(Date.now() * 0.01) * 0.9;
+        fly.x += Math.cos(fly.angle) * currentSpeed;
+        fly.y += Math.sin(fly.angle) * currentSpeed + Math.sin(Date.now() * 0.03) * 1.1;
+
+        targetLookX = Math.max(-34, Math.min(34, (fly.x - w / 2) * 0.28));
+        targetLookY = Math.max(-22, Math.min(22, (fly.y - eyeCenterY) * 0.28));
+      }
+
+      const wingFlap = Math.sin(Date.now() * 0.12) * 5;
+      ctx.save();
+      ctx.translate(fly.x, fly.y);
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 1.2;
+      ctx.shadowBlur = 0;
+
+      ctx.beginPath();
+      ctx.ellipse(-3, -4 - Math.abs(wingFlap) * 0.4, 4.5, 2.2, -0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(3, -4 - Math.abs(wingFlap) * 0.4, 4.5, 2.2, 0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawHalEye(w, h) {
+      const cx = w / 2 + lookX * 0.45;
+      const cy = h * 0.45 + lookY * 0.45;
+      const baseR = Math.min(w, h) * 0.23;
+      const pulse = isSpeaking
+        ? (1 + Math.sin(Date.now() * 0.028) * 0.09)
+        : (1 + Math.sin(Date.now() * 0.004) * 0.025);
+      const r = baseR * pulse;
+
+      ctx.save();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR * 1.18, 0, Math.PI * 2);
+      ctx.fillStyle = '#140303';
+      ctx.strokeStyle = '#4d1414';
+      ctx.lineWidth = 3;
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.shadowColor = CONFIG.corIrritado;
+      ctx.shadowBlur = isSpeaking ? 36 : 24;
+
+      const grad = ctx.createRadialGradient(cx, cy, r * 0.04, cx, cy, r);
+      grad.addColorStop(0.0, '#fff2b2');
+      grad.addColorStop(0.18, '#ff7b00');
+      grad.addColorStop(0.48, '#ff1100');
+      grad.addColorStop(0.82, '#8a0000');
+      grad.addColorStop(1.0, '#1f0000');
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.78, Math.PI * 1.15, Math.PI * 1.48);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = Math.max(2.5, r * 0.06);
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawMouth(w, centerY, eyeW, eyeH) {
+      if (!CONFIG.mostrarBoca) return;
+
+      const mouthX = w / 2 + lookX * 0.65;
+      const mouthY = centerY + eyeH * 0.82 + lookY * 0.4;
+      const mouthW = eyeW * 0.60;
+
+      ctx.save();
+      ctx.strokeStyle = CONFIG.corOlhos;
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = Math.max(3, eyeW * 0.056);
+      ctx.lineCap = 'round';
+
+      if (isSpeaking) {
+        const openAmt = 4 + Math.abs(Math.sin(Date.now() * 0.02)) * (eyeH * 0.17);
+        ctx.beginPath();
+        ctx.roundRect(mouthX - mouthW * 0.40, mouthY - openAmt / 2, mouthW * 0.80, openAmt, openAmt / 2);
+        ctx.fill();
+      } else if (emotion === 'feliz') {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.42, mouthY - 2);
+        ctx.quadraticCurveTo(mouthX, mouthY + eyeH * 0.20, mouthX + mouthW * 0.42, mouthY - 2);
+        ctx.stroke();
+      } else if (emotion === 'surpreso') {
+        ctx.beginPath();
+        ctx.ellipse(mouthX, mouthY + 2, mouthW * 0.17, eyeH * 0.11, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (emotion === 'curioso' || fly.active) {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.28, mouthY + 2);
+        ctx.quadraticCurveTo(mouthX + mouthW * 0.08, mouthY + 5, mouthX + mouthW * 0.35, mouthY - 3);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.30, mouthY);
+        ctx.quadraticCurveTo(mouthX, mouthY + 5, mouthX + mouthW * 0.30, mouthY);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    function drawFace() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      ctx.clearRect(0, 0, w, h);
+
+      lookX += (targetLookX - lookX) * 0.14;
+      lookY += (targetLookY - lookY) * 0.14;
+
+      const isAngry = (emotion === 'bravo' || manualAngry);
+      applyThemeColors(isAngry);
+
+      if (isAngry) {
+        drawHalEye(w, h);
+        requestAnimationFrame(drawFace);
+        return;
+      }
+
+      const baseSize = Math.min(w, h);
+      const eyeW = baseSize * 0.22;
+      let eyeH = baseSize * 0.27;
+      const gap = baseSize * 0.12;
+      const radius = eyeW * 0.28;
+
+      if (emotion === 'surpreso') eyeH *= 1.15;
+      if (emotion === 'feliz') eyeH *= 0.72;
+      if (isSpeaking) eyeH *= (1 + Math.sin(Date.now() * 0.025) * 0.06);
+
+      const currentH = Math.max(4, eyeH * (1 - blinkProgress));
+      const baseCenterY = CONFIG.mostrarBoca ? h * 0.40 : h * 0.45;
+      const centerY = baseCenterY + lookY;
+      const leftX = (w / 2) - gap / 2 - eyeW + lookX;
+      const rightX = (w / 2) + gap / 2 + lookX;
+
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 14;
+
+      drawSingleEye(leftX, centerY - currentH / 2, eyeW, currentH, radius);
+      drawSingleEye(rightX, centerY - currentH / 2, eyeW, currentH, radius);
+
+      if (emotion === 'feliz' && blinkProgress < 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(leftX + eyeW / 2, centerY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.arc(rightX + eyeW / 2, centerY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.fill();
+      }
+
+      const activeEmotion = (fly.active && !isListening && !isSpeaking) ? 'curioso' : emotion;
+      if (activeEmotion === 'curioso' && blinkProgress < 0.5) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.save();
+        ctx.translate(leftX + eyeW / 2, centerY - currentH / 2);
+        ctx.rotate(-0.15);
+        ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(rightX + eyeW / 2, centerY - currentH / 2);
+        ctx.rotate(0.05);
+        ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+        ctx.restore();
+      }
+
+      drawMouth(w, centerY, eyeW, eyeH);
+      updateAndDrawFly(w, h, baseCenterY);
+
+      requestAnimationFrame(drawFace);
+    }
+
+    function drawSingleEye(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, Math.min(r, h / 2));
+      ctx.fill();
+    }
+
+    setInterval(() => {
+      if (emotion !== 'bravo' && !manualAngry && Math.random() < 0.65) {
+        let step = 0;
+        const blinkInt = setInterval(() => {
+          step += 0.25;
+          blinkProgress = step <= 1 ? step : 2 - step;
+          if (step >= 2) {
+            blinkProgress = 0;
+            clearInterval(blinkInt);
+          }
+        }, 25);
+      }
+      if (!fly.active) {
+        if (!isListening && !isSpeaking) {
+          targetLookX = (Math.random() - 0.5) * 20;
+          targetLookY = (Math.random() - 0.5) * 12;
+        } else {
+          targetLookX = 0;
+          targetLookY = 0;
+        }
+      }
+    }, 2800);
+
+    setInterval(() => {
+      if (Math.random() < 0.75) {
+        spawnFly();
+      }
+    }, 14000);
+
+    setTimeout(spawnFly, 4000);
+
+    drawFace();
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = 'pt-BR';
+      recognition.continuous = false;
+      recognition.interimResults = false;
+
+      recognition.onstart = () => {
+        isListening = true;
+        if (fly.active) fly.leaving = true;
+        if (!manualAngry && emotion !== 'bravo') emotion = 'curioso';
+        statusEl.textContent = 'Ouvindo...';
+      };
+
+      recognition.onresult = async (event) => {
+        const text = event.results[0][0].transcript;
+        statusEl.textContent = `"${text}"`;
+        isListening = false;
+        await askAI(text);
+      };
+
+      recognition.onerror = (e) => {
+        isListening = false;
+        if (!manualAngry && emotion !== 'bravo') emotion = 'neutro';
+        statusEl.textContent = e.error === 'no-speech'
+          ? 'Toque na tela para falar'
+          : `Erro no microfone: ${e.error}`;
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+      };
+    }
+
+    function startListening() {
+      requestWakeLock();
+      if (!apiKey) {
+        statusEl.textContent = 'Toque na engrenagem ⚙️ acima para inserir sua API Key.';
+        return;
+      }
+      if (!recognition) {
+        statusEl.textContent = 'Navegador sem suporte a voz.';
+        return;
+      }
+      if (isSpeaking) window.speechSynthesis.cancel();
+      try {
+        recognition.start();
+      } catch (e) {}
+    }
+
+    async function callGemini(model, userText) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const systemPrompt = `${CONFIG.personalidade} Quando ficar irritado ou provocado, responda de forma fria, séria e intimidadora usando "emocao": "bravo". Responda sempre em português, de forma curta e natural (máximo 2 frases), sem markdown ou emojis. Responda EXCLUSIVAMENTE em JSON válido no formato: {"emocao": "feliz|curioso|surpreso|bravo|neutro", "resposta": "seu texto aqui"}`;
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: systemPrompt }]
+          },
+          contents: [{ parts: [{ text: userText }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        throw new Error(data.error?.message || `HTTP ${response.status}`);
+      }
+      return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    }
+
+    async function askAI(userText) {
+      statusEl.textContent = 'Pensando...';
+      const lower = userText.toLowerCase();
+
+      if (/fique calmo|modo normal|desativar modo vermelho|olho branco/.test(lower)) {
+        manualAngry = false;
+        emotion = 'neutro';
+      }
+      const forceAngry = manualAngry || /modo vermelho|olho vermelho|modo hal|fique bravo|fique irritado/.test(lower);
+
+      const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.5-flash'];
+      let lastError = null;
+
+      for (let i = 0; i < modelsToTry.length; i++) {
+        try {
+          if (i === 1) {
+            statusEl.textContent = 'Tentando novamente...';
+            await new Promise(r => setTimeout(r, 1500));
+          }
+          const rawText = await callGemini(modelsToTry[i], userText);
+          const cleaned = rawText.replace(/```json|```/gi, '').trim();
+          let parsed;
+          try {
+            parsed = JSON.parse(cleaned);
+          } catch {
+            parsed = { emocao: 'feliz', resposta: cleaned };
+          }
+
+          emotion = forceAngry ? 'bravo' : (parsed.emocao || 'feliz');
+          speak(parsed.resposta || 'Não consegui formular uma resposta.');
+          return;
+        } catch (err) {
+          lastError = err;
+          const msg = err.message.toLowerCase();
+          const isRetryable = msg.includes('high demand') || msg.includes('overloaded') || msg.includes('503') || msg.includes('not found') || msg.includes('404') || msg.includes('no longer available');
+          if (!isRetryable) break;
+        }
+      }
+
+      emotion = 'bravo';
+      statusEl.textContent = `Erro API: ${lastError?.message || 'Falha na conexão'}`;
+    }
+
+    function speak(text, autoListenAfter = true) {
+      if (calmTimer) clearTimeout(calmTimer);
+      window.speechSynthesis.cancel();
+      if (autoListenAfter) statusEl.textContent = text;
+
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'pt-BR';
+      const chosenVoice = getMaleVoice();
+      if (chosenVoice) utterance.voice = chosenVoice;
+
+      const isAngry = (emotion === 'bravo' || manualAngry);
+      utterance.pitch = isAngry ? CONFIG.tomDeVozBravo : CONFIG.tomDeVozNormal;
+      utterance.rate = isAngry ? CONFIG.velocidadeBravo : CONFIG.velocidadeNormal;
+
+      utterance.onstart = () => { isSpeaking = true; };
+      utterance.onend = () => {
+        isSpeaking = false;
+        if (isAngry && !manualAngry) {
+          calmTimer = setTimeout(() => {
+            if (!isListening && !isSpeaking && !manualAngry) {
+              emotion = 'neutro';
+            }
+          }, 5000);
+        } else if (!manualAngry) {
+          emotion = 'neutro';
+        }
+        if (autoListenAfter) {
+          setTimeout(startListening, 450);
+        }
+      };
+
+      window.speechSynthesis.speak(utterance);
+    }
+
+    document.body.addEventListener('click', startListening);
+  </script>
+</body>
+</html>
