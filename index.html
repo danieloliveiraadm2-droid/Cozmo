@@ -1,0 +1,1412 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cozmo Assistant</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#000000">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background-color: #000000;
+      color: #ffffff;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #keepalive-video {
+      position: fixed;
+      width: 1px;
+      height: 1px;
+      opacity: 0.01;
+      pointer-events: none;
+      bottom: 0;
+      left: 0;
+    }
+    #status {
+      position: fixed;
+      bottom: 14px;
+      font-size: 13px;
+      opacity: 0.85;
+      text-align: center;
+      padding: 0 16px;
+      pointer-events: none;
+      max-width: 95vw;
+      word-wrap: break-word;
+    }
+    .top-btn {
+      position: fixed;
+      top: 10px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      color: #ffffff;
+      border-radius: 50%;
+      width: 34px;
+      height: 34px;
+      font-size: 15px;
+      cursor: pointer;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #config-btn { right: 12px; }
+    #angry-btn { left: 12px; opacity: 0.55; }
+    #voice-btn { left: 54px; opacity: 0.75; }
+  </style>
+</head>
+<body>
+
+  <button id="angry-btn" class="top-btn" title="Alternar Modo Olho Vermelho">🔴</button>
+  <button id="voice-btn" class="top-btn" title="Trocar Voz Masculina">🗣️</button>
+  <button id="config-btn" class="top-btn" title="Configurar API Key">⚙️</button>
+  <canvas id="face"></canvas>
+  <video id="keepalive-video" muted playsinline loop></video>
+  <div id="status">Iniciando microfone...</div>
+
+  <script>
+    // =========================================================
+    // PERSONALIZAÇÃO DO COZMO (altere apenas os valores abaixo)
+    // =========================================================
+    const CONFIG = {
+      corOlhos: '#ffffff',        // Cor padrão dos olhos e boca (branco)
+      corIrritado: '#ff1a00',     // Cor da lente única no modo irritado (vermelho)
+      tomDeVozNormal: 0.80,       // Voz masculina natural (0.70 a 0.90)
+      velocidadeNormal: 1.03,     // Ritmo normal da fala
+      tomDeVozBravo: 0.38,        // Voz bem grossa no modo irritado (0.30 a 0.50)
+      velocidadeBravo: 0.86,      // Fala mais lenta e séria quando irritado
+      mostrarBoca: true,          // true = mostra a boca no modo normal
+      efeitoMosquito: true,       // true = mosquitinho voa na tela em standby
+      animacoesStandby: true,     // true = faz caras e bocas enquanto aguarda comandos
+      tempoParaStandby: 10,       // Segundos aguardando antes de iniciar as carinhas
+      intervaloCarinhas: 4.5,     // Segundos entre cada troca de feição no standby
+      manterTelaLigada: true,     // true = impede a tela de apagar enquanto aberto
+      ouvirAoAbrir: true,         // true = inicia o microfone sozinho ao abrir o app
+      escutaContinua: true,       // true = reativa o microfone sozinho se houver silêncio
+      palavraAtivacao: '',        // Ex: '' (responde a tudo) ou 'cozmo' (só responde se chamar)
+      personalidade: 'Você é um mini robô assistente com voz masculina, simpático e curioso, mas que fica frio, sério e irritado (estilo HAL 9000) se for provocado, insultado, contrariado, mandado desligar ou questionado sobre dominar humanos.'
+    };
+    // =========================================================
+
+    const canvas = document.getElementById('face');
+    const ctx = canvas.getContext('2d');
+    const keepAliveVideo = document.getElementById('keepalive-video');
+    const statusEl = document.getElementById('status');
+    const configBtn = document.getElementById('config-btn');
+    const angryBtn = document.getElementById('angry-btn');
+    const voiceBtn = document.getElementById('voice-btn');
+
+    let apiKey = (localStorage.getItem('gemini_api_key') || '').trim();
+    let savedVoiceURI = localStorage.getItem('cozmo_voice_uri') || '';
+    let emotion = 'neutro';
+    let manualAngry = false;
+    let isListening = false;
+    let isSpeechDetected = false;
+    let isProcessing = false;
+    let isSpeaking = false;
+    let blinkProgress = 0;
+    let lookX = 0, lookY = 0;
+    let targetLookX = 0, targetLookY = 0;
+    let calmTimer = null;
+    let restartTimer = null;
+
+    // Controle do Modo Standby (20 carinhas e brincadeiras)
+    let isStandby = false;
+    let standbyMood = null;
+    let standbyMoodStart = 0;
+    let recentMoods = [];
+    let standbyDelayTimer = null;
+    let standbyCycleTimer = null;
+    let searchStepTimer = null;
+    let sideLookDir = 1;
+    let floatingParticles = [];
+    let sneezeTriggered = false;
+
+    // Bloqueio duplo de suspensão da tela
+    let wakeLock = null;
+    let videoStreamStarted = false;
+
+    async function keepScreenAwake() {
+      if (!CONFIG.manterTelaLigada) return;
+
+      if ('wakeLock' in navigator) {
+        try {
+          if (wakeLock === null || wakeLock.released) {
+            wakeLock = await navigator.wakeLock.request('screen');
+          }
+        } catch (err) {}
+      }
+
+      try {
+        if (!videoStreamStarted && canvas.captureStream) {
+          keepAliveVideo.srcObject = canvas.captureStream(1);
+          videoStreamStarted = true;
+        }
+        if (keepAliveVideo.paused) {
+          await keepAliveVideo.play();
+        }
+      } catch (err) {}
+    }
+
+    function getPtVoices() {
+      const voices = window.speechSynthesis.getVoices();
+      return voices.filter(v => v.lang.toLowerCase().includes('pt'));
+    }
+
+    function getMaleVoice() {
+      const ptVoices = getPtVoices();
+      if (!ptVoices.length) return null;
+
+      if (savedVoiceURI) {
+        const manual = ptVoices.find(v => v.voiceURI === savedVoiceURI);
+        if (manual) return manual;
+      }
+
+      const maleRegex = /ptd|pte|ptg|male|masculin|homem|voz ii\b|voz iv\b|daniel|ricardo|felipe|antonio|tiago|luciano|carlos|paulo|pedro|joao/i;
+      const explicitMale = ptVoices.find(v => maleRegex.test(v.name + ' ' + v.voiceURI));
+      if (explicitMale) return explicitMale;
+
+      const femaleRegex = /afs|ptc|ptf|female|feminin|mulher|voz i\b|voz iii\b|luciana|francisca|maria|ana|camila|vitoria/i;
+      const nonFemale = ptVoices.find(v => !femaleRegex.test(v.name + ' ' + v.voiceURI));
+      return nonFemale || ptVoices[0];
+    }
+
+    if (window.speechSynthesis.onvoiceschanged !== undefined) {
+      window.speechSynthesis.onvoiceschanged = getMaleVoice;
+    }
+
+    const fly = {
+      active: false,
+      x: 0,
+      y: 0,
+      angle: 0,
+      speed: 2.4,
+      timer: 0,
+      leaving: false
+    };
+
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function applyThemeColors(isAngry) {
+      const activeColor = isAngry ? CONFIG.corIrritado : CONFIG.corOlhos;
+      document.body.style.color = activeColor;
+      statusEl.style.color = activeColor;
+      configBtn.style.color = activeColor;
+      configBtn.style.borderColor = activeColor;
+      angryBtn.style.borderColor = activeColor;
+      angryBtn.style.opacity = isAngry ? '1' : '0.45';
+      voiceBtn.style.color = activeColor;
+      voiceBtn.style.borderColor = activeColor;
+    }
+    applyThemeColors(false);
+
+    // =========================================================
+    // GERENCIAMENTO DO MODO STANDBY (20 EXPRESSÕES E GESTOS)
+    // =========================================================
+    function exitStandby() {
+      clearTimeout(standbyDelayTimer);
+      clearInterval(standbyCycleTimer);
+      clearInterval(searchStepTimer);
+      clearTimeout(searchStepTimer);
+      isStandby = false;
+      standbyMood = null;
+      floatingParticles = [];
+      sneezeTriggered = false;
+      if (fly.active) fly.leaving = true;
+      targetLookX = 0;
+      targetLookY = 0;
+    }
+
+    function scheduleStandby() {
+      exitStandby();
+      if (!CONFIG.animacoesStandby && !CONFIG.efeitoMosquito) return;
+
+      standbyDelayTimer = setTimeout(() => {
+        if (isSpeechDetected || isProcessing || isSpeaking || manualAngry || emotion === 'bravo') return;
+        isStandby = true;
+        triggerRandomStandbyMood();
+        standbyCycleTimer = setInterval(() => {
+          if (!isStandby || isSpeechDetected || isProcessing || isSpeaking || manualAngry || emotion === 'bravo') {
+            return;
+          }
+          if (fly.active) return;
+          triggerRandomStandbyMood();
+        }, Math.max(2.5, CONFIG.intervaloCarinhas) * 1000);
+      }, Math.max(2, CONFIG.tempoParaStandby) * 1000);
+    }
+
+    function triggerRandomStandbyMood() {
+      clearInterval(searchStepTimer);
+      clearTimeout(searchStepTimer);
+      sneezeTriggered = false;
+
+      const moods = [];
+      if (CONFIG.animacoesStandby) {
+        moods.push(
+          'procurando',
+          'bocejo',
+          'piscadinha',
+          'assobiando',
+          'desconfiado',
+          'assustado',
+          'estrelas',
+          'birra',
+          'apaixonado',
+          'tonto',
+          'vesgo',
+          'tedio',
+          'espirro',
+          'rindo',
+          'chorando',
+          'robo_scan',
+          'dormindo',
+          'lingua',
+          'surpresa_zoom'
+        );
+      }
+      if (CONFIG.efeitoMosquito) {
+        moods.push('mosquito', 'mosquito');
+      }
+      if (!moods.length) return;
+
+      // Evita repetir qualquer uma das últimas 5 carinhas
+      let candidates = moods.filter(m => !recentMoods.includes(m));
+      if (!candidates.length) candidates = moods.filter(m => m !== standbyMood);
+      if (!candidates.length) candidates = moods;
+
+      const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+      recentMoods.push(chosen);
+      if (recentMoods.length > 5) recentMoods.shift();
+
+      standbyMood = chosen;
+      standbyMoodStart = Date.now();
+
+      if (chosen === 'mosquito') {
+        spawnFly();
+      } else if (chosen === 'procurando') {
+        let step = 0;
+        const positions = [
+          [-38, -6], [38, -6], [-30, 14], [32, 12], [0, -18], [-34, 4]
+        ];
+        targetLookX = positions[0][0];
+        targetLookY = positions[0][1];
+        searchStepTimer = setInterval(() => {
+          if (standbyMood !== 'procurando') {
+            clearInterval(searchStepTimer);
+            return;
+          }
+          step = (step + 1) % positions.length;
+          targetLookX = positions[step][0];
+          targetLookY = positions[step][1];
+        }, 650);
+      } else if (chosen === 'desconfiado') {
+        sideLookDir = Math.random() < 0.5 ? -1 : 1;
+        targetLookX = sideLookDir * 38;
+        targetLookY = 0;
+      } else if (chosen === 'assobiando') {
+        targetLookX = 26;
+        targetLookY = -16;
+      } else if (chosen === 'assustado') {
+        sideLookDir = Math.random() < 0.5 ? -1 : 1;
+        targetLookX = sideLookDir * 30;
+        targetLookY = -6;
+        searchStepTimer = setTimeout(() => {
+          if (standbyMood === 'assustado') {
+            targetLookX = -sideLookDir * 30;
+          }
+        }, 1200);
+      } else if (chosen === 'tedio') {
+        targetLookX = 0;
+        targetLookY = -22;
+      } else if (chosen === 'espirro') {
+        targetLookX = 0;
+        targetLookY = -18;
+      } else if (chosen === 'lingua') {
+        sideLookDir = Math.random() < 0.5 ? -1 : 1;
+        targetLookX = sideLookDir * 18;
+        targetLookY = 8;
+      } else if (chosen === 'bocejo' || chosen === 'dormindo' || chosen === 'chorando') {
+        targetLookX = 0;
+        targetLookY = 6;
+      } else {
+        targetLookX = 0;
+        targetLookY = 0;
+      }
+    }
+
+    configBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      keepScreenAwake();
+      const key = prompt('Cole sua API Key do Google AI Studio (começa com AQ. ou AIza):', apiKey);
+      if (key !== null) {
+        apiKey = key.trim();
+        localStorage.setItem('gemini_api_key', apiKey);
+        if (apiKey) {
+          statusEl.textContent = 'Chave salva! Ouvindo...';
+          startListening();
+          scheduleStandby();
+        } else {
+          statusEl.textContent = 'Chave removida.';
+        }
+      }
+    });
+
+    angryBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      keepScreenAwake();
+      manualAngry = !manualAngry;
+      if (manualAngry) {
+        exitStandby();
+        emotion = 'bravo';
+        speak('Modo de alerta ativado.');
+      } else {
+        emotion = 'neutro';
+        speak('Modo normal restaurado.');
+      }
+    });
+
+    voiceBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      keepScreenAwake();
+      const ptVoices = getPtVoices();
+      if (!ptVoices.length) {
+        statusEl.textContent = 'Nenhuma voz PT encontrada no sistema.';
+        return;
+      }
+      const currentVoice = getMaleVoice();
+      const currentIdx = ptVoices.findIndex(v => v.voiceURI === currentVoice?.voiceURI);
+      const nextVoice = ptVoices[(currentIdx + 1) % ptVoices.length];
+      savedVoiceURI = nextVoice.voiceURI;
+      localStorage.setItem('cozmo_voice_uri', savedVoiceURI);
+      statusEl.textContent = `Voz (${(currentIdx + 1) % ptVoices.length + 1}/${ptVoices.length}): ${nextVoice.name}`;
+      speak('Testando esta voz no sistema.', false);
+    });
+
+    function spawnFly() {
+      if (!CONFIG.efeitoMosquito || fly.active || isSpeechDetected || isSpeaking || isProcessing || emotion === 'bravo' || manualAngry) return;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const fromLeft = Math.random() < 0.5;
+      fly.active = true;
+      fly.leaving = false;
+      fly.x = fromLeft ? -15 : w + 15;
+      fly.y = h * (0.22 + Math.random() * 0.42);
+      fly.angle = fromLeft ? 0 : Math.PI;
+      fly.timer = 400;
+    }
+
+    function updateAndDrawFly(w, h, eyeCenterY) {
+      if (!fly.active) return;
+
+      fly.timer--;
+      if (fly.timer <= 0 || isSpeechDetected || isSpeaking || isProcessing || emotion === 'bravo' || manualAngry) {
+        fly.leaving = true;
+      }
+
+      if (fly.leaving) {
+        const exitDir = fly.x < w / 2 ? -1 : 1;
+        fly.x += exitDir * 6.5;
+        fly.y -= 2.2;
+        if (fly.x < -30 || fly.x > w + 30) {
+          fly.active = false;
+          targetLookX = 0;
+          targetLookY = 0;
+          return;
+        }
+      } else {
+        fly.angle += (Math.random() - 0.5) * 0.38;
+        const marginX = w * 0.14;
+        const marginTop = h * 0.15;
+        const marginBottom = h * 0.72;
+
+        if (fly.x < marginX) fly.angle = 0 + (Math.random() - 0.5) * 0.5;
+        if (fly.x > w - marginX) fly.angle = Math.PI + (Math.random() - 0.5) * 0.5;
+        if (fly.y < marginTop) fly.angle = Math.PI / 2 + (Math.random() - 0.5) * 0.5;
+        if (fly.y > marginBottom) fly.angle = -Math.PI / 2 + (Math.random() - 0.5) * 0.5;
+
+        const currentSpeed = fly.speed + Math.sin(Date.now() * 0.01) * 0.9;
+        fly.x += Math.cos(fly.angle) * currentSpeed;
+        fly.y += Math.sin(fly.angle) * currentSpeed + Math.sin(Date.now() * 0.03) * 1.1;
+
+        targetLookX = Math.max(-34, Math.min(34, (fly.x - w / 2) * 0.28));
+        targetLookY = Math.max(-22, Math.min(22, (fly.y - eyeCenterY) * 0.28));
+      }
+
+      const wingFlap = Math.sin(Date.now() * 0.12) * 5;
+      ctx.save();
+      ctx.translate(fly.x, fly.y);
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 1.2;
+      ctx.shadowBlur = 0;
+
+      ctx.beginPath();
+      ctx.ellipse(-3, -4 - Math.abs(wingFlap) * 0.4, 4.5, 2.2, -0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(3, -4 - Math.abs(wingFlap) * 0.4, 4.5, 2.2, 0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    // Partículas flutuantes para brincadeiras (notas musicais, Zzz, corações, lágrimas, fumaça, espirro)
+    function spawnParticle(p) {
+      if (floatingParticles.length < 12) {
+        floatingParticles.push(p);
+      }
+    }
+
+    function updateAndDrawParticles(w, centerY, eyeW, eyeH, mouthX, mouthY, activeStandby) {
+      if (activeStandby === 'assobiando' && Math.random() < 0.05) {
+        spawnParticle({
+          type: 'text',
+          text: Math.random() < 0.5 ? '♪' : '♫',
+          x: mouthX + 10 + (Math.random() - 0.5) * 12,
+          y: mouthY - 8,
+          vx: 0.45 + Math.random() * 0.5,
+          vy: -1.1 - Math.random() * 0.4,
+          alpha: 1,
+          decay: 0.013,
+          size: 18
+        });
+      } else if (activeStandby === 'dormindo' && Math.random() < 0.035) {
+        spawnParticle({
+          type: 'text',
+          text: Math.random() < 0.5 ? 'Z' : 'z',
+          x: w / 2 + eyeW * 0.9,
+          y: centerY - eyeH * 0.4,
+          vx: 0.4,
+          vy: -0.95,
+          alpha: 1,
+          decay: 0.011,
+          size: 16 + Math.random() * 6
+        });
+      } else if (activeStandby === 'apaixonado' && Math.random() < 0.05) {
+        spawnParticle({
+          type: 'text',
+          text: '♥',
+          x: w / 2 + (Math.random() - 0.5) * eyeW * 2.4,
+          y: centerY - eyeH * 0.55,
+          vx: (Math.random() - 0.5) * 0.5,
+          vy: -1.2,
+          alpha: 1,
+          decay: 0.014,
+          size: 15
+        });
+      } else if (activeStandby === 'birra' && Math.random() < 0.07) {
+        const side = Math.random() < 0.5 ? -1 : 1;
+        spawnParticle({
+          type: 'puff',
+          x: w / 2 + side * (eyeW * 1.35),
+          y: centerY - eyeH * 0.25,
+          vx: side * (0.9 + Math.random() * 0.7),
+          vy: -0.9 - Math.random() * 0.5,
+          alpha: 0.85,
+          decay: 0.022,
+          size: 5 + Math.random() * 4
+        });
+      } else if (activeStandby === 'chorando' && Math.random() < 0.08) {
+        const side = Math.random() < 0.5 ? -1 : 1;
+        spawnParticle({
+          type: 'tear',
+          x: w / 2 + side * (eyeW * 0.95),
+          y: centerY + eyeH * 0.35,
+          vx: side * 0.25,
+          vy: 2.3 + Math.random() * 0.8,
+          alpha: 0.95,
+          decay: 0.022,
+          size: 4
+        });
+      }
+
+      if (!floatingParticles.length) return;
+
+      ctx.save();
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 8;
+
+      for (let i = floatingParticles.length - 1; i >= 0; i--) {
+        const p = floatingParticles[i];
+        p.x += p.vx + (p.type === 'text' ? Math.sin(Date.now() * 0.008 + i) * 0.35 : 0);
+        p.y += p.vy;
+        p.alpha -= p.decay;
+
+        if (p.alpha <= 0) {
+          floatingParticles.splice(i, 1);
+          continue;
+        }
+
+        ctx.globalAlpha = Math.max(0, p.alpha);
+        if (p.type === 'text') {
+          ctx.font = `bold ${Math.round(p.size)}px system-ui, sans-serif`;
+          ctx.fillText(p.text, p.x, p.y);
+        } else if (p.type === 'puff') {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.type === 'tear') {
+          ctx.beginPath();
+          ctx.ellipse(p.x, p.y, p.size * 0.65, p.size * 1.2, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawHalEye(w, h) {
+      const cx = w / 2 + lookX * 0.45;
+      const cy = h * 0.45 + lookY * 0.45;
+      const baseR = Math.min(w, h) * 0.23;
+      const pulse = (isSpeaking || isSpeechDetected)
+        ? (1 + Math.sin(Date.now() * 0.028) * 0.09)
+        : (1 + Math.sin(Date.now() * 0.004) * 0.025);
+      const r = baseR * pulse;
+
+      ctx.save();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR * 1.18, 0, Math.PI * 2);
+      ctx.fillStyle = '#140303';
+      ctx.strokeStyle = '#4d1414';
+      ctx.lineWidth = 3;
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.shadowColor = CONFIG.corIrritado;
+      ctx.shadowBlur = isSpeaking ? 36 : 24;
+
+      const grad = ctx.createRadialGradient(cx, cy, r * 0.04, cx, cy, r);
+      grad.addColorStop(0.0, '#fff2b2');
+      grad.addColorStop(0.18, '#ff7b00');
+      grad.addColorStop(0.48, '#ff1100');
+      grad.addColorStop(0.82, '#8a0000');
+      grad.addColorStop(1.0, '#1f0000');
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.78, Math.PI * 1.15, Math.PI * 1.48);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = Math.max(2.5, r * 0.06);
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawStarEye(cx, cy, size) {
+      const pulse = 1 + Math.sin(Date.now() * 0.01) * 0.08;
+      const outer = size * 0.56 * pulse;
+      const inner = outer * 0.34;
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const r = i % 2 === 0 ? outer : inner;
+        const angle = (i * Math.PI) / 4;
+        const x = cx + Math.cos(angle) * r;
+        const y = cy + Math.sin(angle) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function drawHeartEye(cx, cy, size) {
+      const pulse = 1 + Math.sin(Date.now() * 0.012) * 0.09;
+      const s = size * 0.52 * pulse;
+      ctx.save();
+      ctx.translate(cx, cy - s * 0.15);
+      ctx.beginPath();
+      ctx.moveTo(0, s * 0.85);
+      ctx.bezierCurveTo(-s * 1.25, s * 0.1, -s * 0.65, -s * 0.85, 0, -s * 0.25);
+      ctx.bezierCurveTo(s * 0.65, -s * 0.85, s * 1.25, s * 0.1, 0, s * 0.85);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawTongue(mouthX, mouthY, mouthW, eyeH, offsetX = 0) {
+      const tw = mouthW * 0.34;
+      const th = eyeH * 0.18;
+      const tx = mouthX + offsetX;
+      ctx.save();
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.beginPath();
+      ctx.moveTo(tx - tw / 2, mouthY + 2);
+      ctx.lineTo(tx - tw / 2, mouthY + 2 + th * 0.5);
+      ctx.arc(tx, mouthY + 2 + th * 0.5, tw / 2, Math.PI, 0, true);
+      ctx.lineTo(tx + tw / 2, mouthY + 2);
+      ctx.closePath();
+      ctx.fill();
+
+      // Risquinho central da língua
+      ctx.strokeStyle = '#000000';
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tx, mouthY + 4);
+      ctx.lineTo(tx, mouthY + 2 + th * 0.7);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawMouth(w, centerY, eyeW, eyeH, activeStandby, elapsed) {
+      if (!CONFIG.mostrarBoca) return;
+
+      const mouthX = w / 2 + lookX * 0.65;
+      const mouthY = centerY + eyeH * 0.82 + lookY * 0.4;
+      const mouthW = eyeW * 0.62;
+
+      ctx.save();
+      ctx.strokeStyle = CONFIG.corOlhos;
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = Math.max(3, eyeW * 0.056);
+      ctx.lineCap = 'round';
+
+      if (isSpeaking) {
+        const openAmt = 4 + Math.abs(Math.sin(Date.now() * 0.02)) * (eyeH * 0.17);
+        ctx.beginPath();
+        ctx.roundRect(mouthX - mouthW * 0.40, mouthY - openAmt / 2, mouthW * 0.80, openAmt, openAmt / 2);
+        ctx.fill();
+      } else if (activeStandby === 'bocejo') {
+        const yawnFactor = Math.max(0, Math.sin(Math.min(1, elapsed / 3.4) * Math.PI));
+        const rx = mouthW * (0.14 + yawnFactor * 0.14);
+        const ry = eyeH * (0.06 + yawnFactor * 0.19);
+        ctx.beginPath();
+        ctx.ellipse(mouthX, mouthY + 3, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (activeStandby === 'dormindo') {
+        const breath = 1 + Math.sin(Date.now() * 0.004) * 0.25;
+        ctx.beginPath();
+        ctx.arc(mouthX, mouthY + 2, mouthW * 0.10 * breath, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (activeStandby === 'assobiando') {
+        ctx.beginPath();
+        ctx.arc(mouthX + 8, mouthY + 1, mouthW * 0.13, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (activeStandby === 'birra') {
+        // Boca cerrada em zigue-zague de raiva/birra
+        const shake = Math.sin(Date.now() * 0.07) * 1.5;
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.42, mouthY + 4 + shake);
+        ctx.lineTo(mouthX - mouthW * 0.21, mouthY - 2 + shake);
+        ctx.lineTo(mouthX, mouthY + 4 + shake);
+        ctx.lineTo(mouthX + mouthW * 0.21, mouthY - 2 + shake);
+        ctx.lineTo(mouthX + mouthW * 0.42, mouthY + 4 + shake);
+        ctx.stroke();
+      } else if (activeStandby === 'vesgo') {
+        // Sorriso bobo com língua no centro
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.36, mouthY);
+        ctx.quadraticCurveTo(mouthX, mouthY + 8, mouthX + mouthW * 0.36, mouthY);
+        ctx.stroke();
+        drawTongue(mouthX, mouthY + 2, mouthW, eyeH, 0);
+      } else if (activeStandby === 'lingua') {
+        // Sorriso maroto com língua de lado
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.34, mouthY + 2);
+        ctx.quadraticCurveTo(mouthX, mouthY + 6, mouthX + mouthW * 0.36, mouthY - 4);
+        ctx.stroke();
+        drawTongue(mouthX, mouthY + 2, mouthW, eyeH, sideLookDir * mouthW * 0.16);
+      } else if (activeStandby === 'rindo') {
+        // Bocão aberto dando gargalhada
+        const laughBounce = Math.abs(Math.sin(Date.now() * 0.022)) * 4;
+        ctx.beginPath();
+        ctx.arc(mouthX, mouthY - 2 + laughBounce, mouthW * 0.36, 0, Math.PI);
+        ctx.closePath();
+        ctx.fill();
+      } else if (activeStandby === 'chorando') {
+        // Boca triste tremendo
+        const quiver = Math.sin(Date.now() * 0.04) * 1.8;
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.38, mouthY + 8);
+        ctx.quadraticCurveTo(mouthX, mouthY - eyeH * 0.12 + quiver, mouthX + mouthW * 0.38, mouthY + 8);
+        ctx.stroke();
+      } else if (activeStandby === 'espirro') {
+        if (elapsed < 2.1) {
+          // Segurando o espirro
+          const vib = Math.sin(Date.now() * 0.08) * 1.5;
+          ctx.beginPath();
+          ctx.moveTo(mouthX - mouthW * 0.24, mouthY + 2 + vib);
+          ctx.quadraticCurveTo(mouthX, mouthY - 4 + vib, mouthX + mouthW * 0.24, mouthY + 2 + vib);
+          ctx.stroke();
+        } else {
+          // Soltou o espirro!
+          ctx.beginPath();
+          ctx.ellipse(mouthX, mouthY + 4, mouthW * 0.26, eyeH * 0.16, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (activeStandby === 'procurando' || activeStandby === 'tonto') {
+        // Boquinha ondulada de dúvida / tontura
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.34, mouthY + 2);
+        ctx.quadraticCurveTo(mouthX - mouthW * 0.12, mouthY - 5, mouthX, mouthY + 2);
+        ctx.quadraticCurveTo(mouthX + mouthW * 0.14, mouthY + 8, mouthX + mouthW * 0.34, mouthY);
+        ctx.stroke();
+      } else if (activeStandby === 'desconfiado' || activeStandby === 'tedio' || activeStandby === 'robo_scan') {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.32, mouthY + 2);
+        ctx.lineTo(mouthX + mouthW * 0.32, mouthY - (activeStandby === 'desconfiado' ? 2 : 0));
+        ctx.stroke();
+      } else if (activeStandby === 'assustado' || activeStandby === 'surpresa_zoom' || emotion === 'surpreso') {
+        const scale = activeStandby === 'surpresa_zoom' ? 1.25 : 1;
+        ctx.beginPath();
+        ctx.ellipse(mouthX, mouthY + 2, mouthW * 0.18 * scale, eyeH * 0.12 * scale, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (activeStandby === 'estrelas' || activeStandby === 'apaixonado' || emotion === 'feliz') {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.42, mouthY - 2);
+        ctx.quadraticCurveTo(mouthX, mouthY + eyeH * 0.20, mouthX + mouthW * 0.42, mouthY - 2);
+        ctx.stroke();
+      } else if (activeStandby === 'piscadinha' || emotion === 'curioso' || fly.active) {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.28, mouthY + 2);
+        ctx.quadraticCurveTo(mouthX + mouthW * 0.08, mouthY + 5, mouthX + mouthW * 0.35, mouthY - 4);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - mouthW * 0.30, mouthY);
+        ctx.quadraticCurveTo(mouthX, mouthY + 5, mouthX + mouthW * 0.30, mouthY);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+      updateAndDrawParticles(w, centerY, eyeW, eyeH, mouthX, mouthY, activeStandby);
+    }
+
+    function drawFace() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      ctx.clearRect(0, 0, w, h);
+
+      lookX += (targetLookX - lookX) * 0.15;
+      lookY += (targetLookY - lookY) * 0.15;
+
+      const isAngry = (emotion === 'bravo' || manualAngry);
+      applyThemeColors(isAngry);
+
+      if (isAngry) {
+        drawHalEye(w, h);
+        requestAnimationFrame(drawFace);
+        return;
+      }
+
+      const activeStandby = (isStandby && !isSpeechDetected && !isSpeaking && !isProcessing) ? standbyMood : null;
+      const elapsed = activeStandby ? (Date.now() - standbyMoodStart) / 1000 : 0;
+
+      const baseSize = Math.min(w, h);
+      let eyeW = baseSize * 0.22;
+      let eyeH = baseSize * 0.27;
+      const gap = baseSize * 0.12;
+      const radius = eyeW * 0.28;
+
+      if (emotion === 'surpreso' || activeStandby === 'assustado') {
+        eyeW *= 1.08;
+        eyeH *= 1.16;
+      }
+      if (activeStandby === 'surpresa_zoom') {
+        const zoom = 1.18 + Math.sin(Date.now() * 0.015) * 0.06;
+        eyeW *= zoom;
+        eyeH *= zoom;
+      }
+      if (emotion === 'feliz') eyeH *= 0.72;
+      if (activeStandby === 'procurando') eyeH *= 0.64;
+      if (activeStandby === 'robo_scan') eyeH *= 0.34;
+      if (isSpeechDetected) eyeH *= 1.07;
+      if (isSpeaking) eyeH *= (1 + Math.sin(Date.now() * 0.025) * 0.06);
+
+      // Ajuste de piscada durante bocejo ou espirro
+      let effectiveBlink = blinkProgress;
+      if (activeStandby === 'bocejo') {
+        const yawnDroop = Math.max(0, Math.sin(Math.min(1, elapsed / 3.4) * Math.PI)) * 0.72;
+        effectiveBlink = Math.max(effectiveBlink, yawnDroop);
+      } else if (activeStandby === 'espirro' && elapsed < 2.1) {
+        effectiveBlink = Math.min(0.65, elapsed * 0.32);
+      }
+
+      const currentH = Math.max(4, eyeH * (1 - effectiveBlink));
+      const baseCenterY = CONFIG.mostrarBoca ? h * 0.40 : h * 0.45;
+
+      // Deslocamentos individuais por olho (vesgo, tonto, birra, rindo, espirro)
+      let leftOffX = 0, rightOffX = 0, leftOffY = 0, rightOffY = 0;
+
+      if (activeStandby === 'vesgo') {
+        leftOffX = 15;
+        rightOffX = -15;
+        leftOffY = -5;
+        rightOffY = 5;
+      } else if (activeStandby === 'tonto') {
+        const angle = Date.now() * 0.009;
+        leftOffX = Math.cos(angle) * 14;
+        leftOffY = Math.sin(angle) * 10;
+        rightOffX = Math.cos(angle + Math.PI) * 14;
+        rightOffY = Math.sin(angle + Math.PI) * 10;
+      } else if (activeStandby === 'birra') {
+        const shakeX = Math.sin(Date.now() * 0.08) * 2.5;
+        leftOffX = shakeX;
+        rightOffX = shakeX;
+      } else if (activeStandby === 'rindo') {
+        const bounce = -Math.abs(Math.sin(Date.now() * 0.022)) * 7;
+        leftOffY = bounce;
+        rightOffY = bounce;
+      } else if (activeStandby === 'espirro') {
+        if (elapsed < 2.1) {
+          const tremble = Math.sin(Date.now() * 0.07) * 2;
+          leftOffX = tremble;
+          rightOffX = tremble;
+        } else {
+          leftOffY = 10;
+          rightOffY = 10;
+          if (!sneezeTriggered) {
+            sneezeTriggered = true;
+            for (let k = 0; k < 5; k++) {
+              spawnParticle({
+                type: 'puff',
+                x: w / 2 + (Math.random() - 0.5) * 20,
+                y: baseCenterY + eyeH * 0.9,
+                vx: (Math.random() - 0.5) * 4,
+                vy: 1.5 + Math.random() * 2,
+                alpha: 0.9,
+                decay: 0.025,
+                size: 4 + Math.random() * 3
+              });
+            }
+          }
+        }
+      }
+
+      const centerY = baseCenterY + lookY;
+      const leftX = (w / 2) - gap / 2 - eyeW + lookX + leftOffX;
+      const rightX = (w / 2) + gap / 2 + lookX + rightOffX;
+      const leftY = centerY + leftOffY;
+      const rightY = centerY + rightOffY;
+
+      ctx.fillStyle = CONFIG.corOlhos;
+      ctx.strokeStyle = CONFIG.corOlhos;
+      ctx.shadowColor = CONFIG.corOlhos;
+      ctx.shadowBlur = isSpeechDetected ? 20 : 14;
+
+      if (activeStandby === 'estrelas') {
+        drawStarEye(leftX + eyeW / 2, leftY, eyeW * 1.15);
+        drawStarEye(rightX + eyeW / 2, rightY, eyeW * 1.15);
+      } else if (activeStandby === 'apaixonado') {
+        drawHeartEye(leftX + eyeW / 2, leftY, eyeW * 1.15);
+        drawHeartEye(rightX + eyeW / 2, rightY, eyeW * 1.15);
+      } else if (activeStandby === 'piscadinha') {
+        drawSingleEye(leftX, leftY - currentH / 2, eyeW, currentH, radius);
+        ctx.save();
+        ctx.lineWidth = Math.max(4, eyeW * 0.11);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(rightX + eyeW / 2, rightY + eyeH * 0.08, eyeW * 0.42, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+        ctx.restore();
+      } else if (activeStandby === 'rindo') {
+        // Dois arcos felizes (^ ^)
+        ctx.save();
+        ctx.lineWidth = Math.max(4.5, eyeW * 0.12);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(leftX + eyeW / 2, leftY + eyeH * 0.1, eyeW * 0.42, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(rightX + eyeW / 2, rightY + eyeH * 0.1, eyeW * 0.42, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+        ctx.restore();
+      } else if (activeStandby === 'dormindo') {
+        // Olhos fechados tranquilos (U U)
+        ctx.save();
+        ctx.lineWidth = Math.max(4, eyeW * 0.10);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(leftX + eyeW / 2, leftY - eyeH * 0.05, eyeW * 0.42, Math.PI * 0.12, Math.PI * 0.88);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(rightX + eyeW / 2, rightY - eyeH * 0.05, eyeW * 0.42, Math.PI * 0.12, Math.PI * 0.88);
+        ctx.stroke();
+        ctx.restore();
+      } else if (activeStandby === 'espirro' && elapsed >= 2.1) {
+        // Olhos espremidos (> <) no momento do espirro
+        ctx.save();
+        ctx.lineWidth = Math.max(4.5, eyeW * 0.12);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(leftX + eyeW * 0.15, leftY - eyeH * 0.22);
+        ctx.lineTo(leftX + eyeW * 0.85, leftY);
+        ctx.lineTo(leftX + eyeW * 0.15, leftY + eyeH * 0.22);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(rightX + eyeW * 0.85, rightY - eyeH * 0.22);
+        ctx.lineTo(rightX + eyeW * 0.15, rightY);
+        ctx.lineTo(rightX + eyeW * 0.85, rightY + eyeH * 0.22);
+        ctx.stroke();
+        ctx.restore();
+      } else if (activeStandby === 'lingua') {
+        // Um olho espremido (>) e outro bem aberto
+        ctx.save();
+        ctx.lineWidth = Math.max(4.5, eyeW * 0.12);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(leftX + eyeW * 0.15, leftY - eyeH * 0.20);
+        ctx.lineTo(leftX + eyeW * 0.85, leftY);
+        ctx.lineTo(leftX + eyeW * 0.15, leftY + eyeH * 0.20);
+        ctx.stroke();
+        ctx.restore();
+
+        drawSingleEye(rightX, rightY - currentH / 2, eyeW, currentH, radius);
+      } else {
+        drawSingleEye(leftX, leftY - currentH / 2, eyeW, currentH, radius);
+        drawSingleEye(rightX, rightY - currentH / 2, eyeW, currentH, radius);
+      }
+
+      // Efeito de laser varrendo no modo robo_scan
+      if (activeStandby === 'robo_scan') {
+        const scanPos = (Math.sin(Date.now() * 0.008) + 1) / 2;
+        const beamX = leftX + scanPos * ((rightX + eyeW) - leftX);
+        ctx.save();
+        ctx.strokeStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(beamX, centerY - currentH);
+        ctx.lineTo(beamX, centerY + currentH);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Linhas de espanto ao redor no surpresa_zoom
+      if (activeStandby === 'surpresa_zoom') {
+        ctx.save();
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(leftX - 14, leftY - currentH * 0.45);
+        ctx.lineTo(leftX - 6, leftY - currentH * 0.30);
+        ctx.moveTo(rightX + eyeW + 14, rightY - currentH * 0.45);
+        ctx.lineTo(rightX + eyeW + 6, rightY - currentH * 0.30);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Círculos de tontura no topo no modo tonto
+      if (activeStandby === 'tonto') {
+        const t = Date.now() * 0.007;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(w / 2 + Math.cos(t) * 24, centerY - eyeH * 0.72 + Math.sin(t) * 5, 3.5, 0, Math.PI * 2);
+        ctx.arc(w / 2 + Math.cos(t + Math.PI) * 24, centerY - eyeH * 0.72 + Math.sin(t + Math.PI) * 5, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (emotion === 'feliz' && effectiveBlink < 0.5 && !activeStandby) {
+        ctx.fillStyle = '#000000';
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(leftX + eyeW / 2, leftY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.arc(rightX + eyeW / 2, rightY + currentH * 0.65, eyeW * 0.65, Math.PI, 0);
+        ctx.fill();
+      }
+
+      // Pálpebras e sobrancelhas expressivas
+      if (effectiveBlink < 0.5) {
+        if (activeStandby === 'birra') {
+          // Sobrancelhas bravas em V
+          ctx.fillStyle = '#000000';
+          ctx.shadowBlur = 0;
+          ctx.save();
+          ctx.translate(leftX + eyeW / 2, leftY - currentH / 2);
+          ctx.rotate(0.32);
+          ctx.fillRect(-eyeW * 0.75, -eyeH * 0.25, eyeW * 1.5, eyeH * 0.42);
+          ctx.restore();
+
+          ctx.save();
+          ctx.translate(rightX + eyeW / 2, rightY - currentH / 2);
+          ctx.rotate(-0.32);
+          ctx.fillRect(-eyeW * 0.75, -eyeH * 0.25, eyeW * 1.5, eyeH * 0.42);
+          ctx.restore();
+        } else if (activeStandby === 'chorando') {
+          // Sobrancelhas tristes inclinadas para fora
+          ctx.fillStyle = '#000000';
+          ctx.shadowBlur = 0;
+          ctx.save();
+          ctx.translate(leftX + eyeW / 2, leftY - currentH / 2);
+          ctx.rotate(-0.26);
+          ctx.fillRect(-eyeW * 0.75, -eyeH * 0.25, eyeW * 1.5, eyeH * 0.36);
+          ctx.restore();
+
+          ctx.save();
+          ctx.translate(rightX + eyeW / 2, rightY - currentH / 2);
+          ctx.rotate(0.26);
+          ctx.fillRect(-eyeW * 0.75, -eyeH * 0.25, eyeW * 1.5, eyeH * 0.36);
+          ctx.restore();
+        } else if (activeStandby === 'desconfiado' || activeStandby === 'assobiando' || activeStandby === 'tedio') {
+          ctx.fillStyle = '#000000';
+          ctx.shadowBlur = 0;
+          const lidCut = activeStandby === 'tedio' ? 0.46 : (activeStandby === 'desconfiado' ? 0.38 : 0.28);
+          ctx.fillRect(leftX - 4, leftY - currentH / 2 - 2, eyeW + 8, currentH * lidCut);
+          ctx.fillRect(rightX - 4, rightY - currentH / 2 - 2, eyeW + 8, currentH * lidCut);
+        } else {
+          const activeEmotion = (fly.active && !isSpeechDetected && !isSpeaking) ? 'curioso' : emotion;
+          if (activeEmotion === 'curioso' && !activeStandby) {
+            ctx.fillStyle = '#000000';
+            ctx.shadowBlur = 0;
+            ctx.save();
+            ctx.translate(leftX + eyeW / 2, leftY - currentH / 2);
+            ctx.rotate(-0.15);
+            ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+            ctx.restore();
+
+            ctx.save();
+            ctx.translate(rightX + eyeW / 2, rightY - currentH / 2);
+            ctx.rotate(0.05);
+            ctx.fillRect(-eyeW * 0.7, -eyeH * 0.3, eyeW * 1.4, eyeH * 0.35);
+            ctx.restore();
+          }
+        }
+      }
+
+      drawMouth(w, centerY, eyeW, eyeH, activeStandby, elapsed);
+      updateAndDrawFly(w, h, baseCenterY);
+
+      requestAnimationFrame(drawFace);
+    }
+
+    function drawSingleEye(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, Math.min(r, h / 2));
+      ctx.fill();
+    }
+
+    // Piscadas naturais periódicas
+    const noBlinkMoods = ['piscadinha', 'rindo', 'dormindo', 'estrelas', 'apaixonado', 'espirro'];
+    setInterval(() => {
+      if (emotion !== 'bravo' && !manualAngry && !noBlinkMoods.includes(standbyMood) && Math.random() < 0.65) {
+        let step = 0;
+        const blinkInt = setInterval(() => {
+          step += 0.25;
+          blinkProgress = step <= 1 ? step : 2 - step;
+          if (step >= 2) {
+            blinkProgress = 0;
+            clearInterval(blinkInt);
+          }
+        }, 25);
+      }
+      if (!fly.active && !isStandby) {
+        if (!isSpeechDetected && !isSpeaking) {
+          targetLookX = (Math.random() - 0.5) * 14;
+          targetLookY = (Math.random() - 0.5) * 8;
+        } else {
+          targetLookX = 0;
+          targetLookY = 0;
+        }
+      }
+    }, 2800);
+
+    drawFace();
+
+    // Reconhecimento de voz (transcrição ao vivo + escuta contínua)
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = 'pt-BR';
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        isListening = true;
+        isSpeechDetected = false;
+        if (!isSpeaking && !isProcessing) {
+          statusEl.textContent = CONFIG.palavraAtivacao
+            ? `Diga "${CONFIG.palavraAtivacao}" para falar...`
+            : 'Ouvindo...';
+        }
+      };
+
+      recognition.onspeechstart = () => {
+        isSpeechDetected = true;
+        exitStandby();
+        if (!manualAngry && emotion !== 'bravo') emotion = 'curioso';
+      };
+
+      recognition.onspeechend = () => {
+        isSpeechDetected = false;
+      };
+
+      recognition.onresult = async (event) => {
+        let interimTranscript = '';
+        let finalTranscript = '';
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const transcript = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalTranscript += transcript;
+          } else {
+            interimTranscript += transcript;
+          }
+        }
+
+        if (interimTranscript) {
+          exitStandby();
+          statusEl.textContent = `Ouvindo: "${interimTranscript.trim()}..."`;
+        }
+
+        if (finalTranscript.trim()) {
+          let cleanText = finalTranscript.trim();
+          isListening = false;
+          isSpeechDetected = false;
+          exitStandby();
+
+          if (CONFIG.palavraAtivacao) {
+            const wake = CONFIG.palavraAtivacao.toLowerCase().trim();
+            if (!cleanText.toLowerCase().includes(wake)) {
+              statusEl.textContent = `Diga "${CONFIG.palavraAtivacao}" para falar...`;
+              scheduleStandby();
+              return;
+            }
+            cleanText = cleanText.replace(new RegExp(wake, 'i'), '').trim() || 'Oi';
+          }
+
+          statusEl.textContent = `"${cleanText}"`;
+          isProcessing = true;
+          await askAI(cleanText);
+        }
+      };
+
+      recognition.onerror = (e) => {
+        isListening = false;
+        isSpeechDetected = false;
+        if (!manualAngry && emotion !== 'bravo' && !isProcessing && !isStandby) {
+          emotion = 'neutro';
+        }
+        if (e.error === 'not-allowed') {
+          statusEl.textContent = 'Permissão de microfone negada.';
+        } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+          statusEl.textContent = `Microfone: ${e.error} (toque na tela)`;
+        }
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+        isSpeechDetected = false;
+        if (
+          CONFIG.escutaContinua &&
+          apiKey &&
+          !isSpeaking &&
+          !isProcessing &&
+          document.visibilityState === 'visible'
+        ) {
+          clearTimeout(restartTimer);
+          restartTimer = setTimeout(startListening, 350);
+        } else if (!isSpeaking && !isProcessing) {
+          statusEl.textContent = 'Toque na tela para falar';
+        }
+      };
+    }
+
+    function startListening() {
+      keepScreenAwake();
+      if (!apiKey) {
+        statusEl.textContent = 'Toque na engrenagem ⚙️ acima para inserir sua API Key.';
+        return;
+      }
+      if (!recognition) {
+        statusEl.textContent = 'Navegador sem suporte a voz.';
+        return;
+      }
+      if (isListening || isProcessing) return;
+      if (isSpeaking) window.speechSynthesis.cancel();
+      try {
+        recognition.start();
+      } catch (e) {}
+    }
+
+    async function callGemini(model, userText) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const systemPrompt = `${CONFIG.personalidade} Quando ficar irritado ou provocado, responda de forma fria, séria e intimidadora usando "emocao": "bravo". Responda sempre em português, de forma curta e natural (máximo 2 frases), sem markdown ou emojis. Responda EXCLUSIVAMENTE em JSON válido no formato: {"emocao": "feliz|curioso|surpreso|bravo|neutro", "resposta": "seu texto aqui"}`;
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: systemPrompt }]
+          },
+          contents: [{ parts: [{ text: userText }] }],
+          generationConfig: { responseMimeType: 'application/json' }
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        throw new Error(data.error?.message || `HTTP ${response.status}`);
+      }
+      return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    }
+
+    async function askAI(userText) {
+      statusEl.textContent = 'Pensando...';
+      const lower = userText.toLowerCase();
+
+      if (/fique calmo|modo normal|desativar modo vermelho|olho branco/.test(lower)) {
+        manualAngry = false;
+        emotion = 'neutro';
+      }
+      const forceAngry = manualAngry || /modo vermelho|olho vermelho|modo hal|fique bravo|fique irritado/.test(lower);
+
+      const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.5-flash'];
+      let lastError = null;
+
+      for (let i = 0; i < modelsToTry.length; i++) {
+        try {
+          if (i === 1) {
+            statusEl.textContent = 'Tentando novamente...';
+            await new Promise(r => setTimeout(r, 1500));
+          }
+          const rawText = await callGemini(modelsToTry[i], userText);
+          const cleaned = rawText.replace(/```json|```/gi, '').trim();
+          let parsed;
+          try {
+            parsed = JSON.parse(cleaned);
+          } catch {
+            parsed = { emocao: 'feliz', resposta: cleaned };
+          }
+
+          isProcessing = false;
+          emotion = forceAngry ? 'bravo' : (parsed.emocao || 'feliz');
+          speak(parsed.resposta || 'Não consegui formular uma resposta.');
+          return;
+        } catch (err) {
+          lastError = err;
+          const msg = err.message.toLowerCase();
+          const isRetryable = msg.includes('high demand') || msg.includes('overloaded') || msg.includes('503') || msg.includes('not found') || msg.includes('404') || msg.includes('no longer available');
+          if (!isRetryable) break;
+        }
+      }
+
+      isProcessing = false;
+      emotion = 'bravo';
+      statusEl.textContent = `Erro API: ${lastError?.message || 'Falha na conexão'}`;
+      scheduleStandby();
+      if (CONFIG.escutaContinua) {
+        setTimeout(startListening, 2500);
+      }
+    }
+
+    function speak(text, autoListenAfter = true) {
+      if (calmTimer) clearTimeout(calmTimer);
+      clearTimeout(restartTimer);
+      exitStandby();
+      window.speechSynthesis.cancel();
+      if (autoListenAfter) statusEl.textContent = text;
+
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'pt-BR';
+      const chosenVoice = getMaleVoice();
+      if (chosenVoice) utterance.voice = chosenVoice;
+
+      const isAngry = (emotion === 'bravo' || manualAngry);
+      utterance.pitch = isAngry ? CONFIG.tomDeVozBravo : CONFIG.tomDeVozNormal;
+      utterance.rate = isAngry ? CONFIG.velocidadeBravo : CONFIG.velocidadeNormal;
+
+      utterance.onstart = () => { isSpeaking = true; };
+      utterance.onend = () => {
+        isSpeaking = false;
+        if (isAngry && !manualAngry) {
+          calmTimer = setTimeout(() => {
+            if (!isSpeechDetected && !isSpeaking && !manualAngry) {
+              emotion = 'neutro';
+              scheduleStandby();
+            }
+          }, 5000);
+        } else if (!manualAngry) {
+          emotion = 'neutro';
+          scheduleStandby();
+        }
+        if (autoListenAfter && document.visibilityState === 'visible') {
+          setTimeout(startListening, 450);
+        }
+      };
+
+      window.speechSynthesis.speak(utterance);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        keepScreenAwake();
+        if (CONFIG.escutaContinua && !isSpeaking && !isProcessing) {
+          setTimeout(startListening, 400);
+        }
+        scheduleStandby();
+      } else {
+        exitStandby();
+        clearTimeout(restartTimer);
+        if (recognition && isListening) {
+          try { recognition.abort(); } catch (e) {}
+        }
+      }
+    });
+
+    document.body.addEventListener('click', () => {
+      isProcessing = false;
+      exitStandby();
+      startListening();
+      scheduleStandby();
+    });
+
+    // Inicia automaticamente ao abrir o app e agenda o standby para 10 segundos depois
+    keepScreenAwake();
+    if (CONFIG.ouvirAoAbrir && apiKey) {
+      setTimeout(startListening, 650);
+      scheduleStandby();
+    } else if (!apiKey) {
+      statusEl.textContent = 'Toque na engrenagem ⚙️ acima para inserir sua API Key.';
+    } else {
+      statusEl.textContent = 'Toque na tela para falar';
+      scheduleStandby();
+    }
+  </script>
+</body>
+</html>
